@@ -22,6 +22,7 @@ The parser accepts `key = value` pairs, ignores blank lines, and strips anything
 | `memory_flag` | bool (0/1) | Toggle for generating memory usage reports for debugging (run with `mprof` to generate the report and plots). |
 | `runtime_flag` | bool (0/1) | Toggle for wall-clock timers and debugging print statements to stdout. |
 | `printGrad` | bool (0/1) | Toggle for printing out per-layer gradient norms each epoch. Helps debug vanishing/exploding gradients or confirm that all atoms receive updates. |
+| `eval_bands_only` | bool (0/1) | When `1`, evaluate the band structure directly from a given local pseudopotential and **stop** — no training of any kind. The source is auto-detected in the inputs folder: a tabulated reciprocal-space potential `init_qSpace_pot.par`, a tabulated real-space potential `init_rSpace_pot.par` (Fourier-transformed in-code), a saved NN `init_PPmodel.pth`, or (if none) the analytic Zunger `init_<atom>Params.par`. Outputs are written as `evalBS_*`. Spin-polarized tables are supported via the `*_spin` files when `tot_magnetization != 0`. Requires `local_env_corr = 0`. See [Direct band structure from a given potential](workflows.md#direct-band-structure-from-a-given-potential-no-training-eval_bands_only). |
 
 
 ## Spin-Orbit

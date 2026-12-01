@@ -86,9 +86,9 @@ fig, ax = plt.subplots()
 
 for ib in range(n_band_start, n_band_end):
   # Index ib + 1 because the first column just holds the x axis grid
-  ax.plot(kpoints, bands[:, ib + 1], 'o-', color='b', linewidth='0.8', markersize=1.5)
+  ax.plot(kpoints, bands[:, ib + 1], '-', color='b', linewidth='0.8') #, markersize=1.5)
   if ref_bands is not None:
-    ax.scatter(kpoints, ref_bands[:, ib + 1], color='r')
+    ax.scatter(kpoints, ref_bands[:, ib + 1], color='grey', s=8)
 
 ax.set_xlabel("k")
 ax.set_ylabel("E(k)")

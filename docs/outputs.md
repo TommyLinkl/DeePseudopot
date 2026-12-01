@@ -11,6 +11,16 @@ DeepPseudopot generates a rich set of artefacts as it initializes, trains, and e
 | `initZunger_pot.dat`, <br>`initZunger_qSpace_pot.dat` | Real- and reciprocal-space potential files derived from the initialized network. |
 | `initZunger_PPmodel.pth`, <br>`initZunger_epoch_<N>_PPmodel.pth` | Neural-network checkpoints saved during the optional Zunger pre-fit stage. |
 
+## No-Training Evaluation Outputs (`eval_bands_only = 1`)
+
+Produced by the [direct band-structure evaluation](workflows.md#direct-band-structure-from-a-given-potential-no-training-eval_bands_only) workflow. No training checkpoints or cost files are written in this mode.
+
+| File | Description |
+| --- | --- |
+| `evalBS_BS_sys<i>.dat` | The evaluated band structure of system `<i>` (first column: $\mathbf{k}$-path distance; remaining columns: band energies). `_sys<i>_trueE.dat` / `_relative.dat` variants are written when the system defines a reference band. |
+| `evalBS_plotBS.{pdf,png}` | Plot of the evaluated band structure(s) against the reference bands. |
+| `evalBS_qSpace_pot.dat`, <br>`evalBS_qSpace_pot_spin.dat` | The reciprocal-space local potential $v(q)$ actually used (and its spin-resolved `V0`/`b`/`Vup`/`Vdn` table for spin-polarized runs). Omitted when evaluating directly from the analytic Zunger parameters. |
+
 ## Training and Refinement Outputs
 
 | File | Description |

@@ -127,6 +127,32 @@ Preferred for traditional Zunger, as well as for NL/SO parameters where the loss
 - Run `python eval_fullBand.py /path/to/inputs/ /path/to/results/` with any initialized pseudopotential to score new systems or dense $\mathbf{k}$-paths. 
 - The script `eval_fullBand.py` is optimized for low memory use and parallel efficiency.
 
+### Direct band structure from a given potential — no training (`eval_bands_only`)
+
+Set `eval_bands_only = 1` in `NN_config.par` to read a **given local pseudopotential**, solve the Hamiltonian, write the band structure, and **stop** — with no Zunger pre-training, no band fitting, and no Monte Carlo. This is the path to take when you already have a local potential (e.g. a tabulated $v(q)$ exported from an earlier run, an *ab initio* reference, or a real-space potential you edited by hand) and simply want its band structure. The driver (`main.py`) builds the system(s), sets up the SO/NL channels as usual, then runs `utils.NN_train.evalBS_noGrad` through the no-gradient path of the Hamiltonian.
+
+The potential source is **auto-detected** from the files present in the inputs folder, in this precedence:
+
+| Precedence | File(s) in inputs folder | What is used |
+| --- | --- | --- |
+| 1 | `init_qSpace_pot.par` (and `init_qSpace_pot_spin.par` if spin-polarized) | The tabulated reciprocal-space form factor $v(q)$, used **directly** by linear interpolation (`utils.nn_models.TabulatedLocalPP`). **No NN is fit to it.** |
+| 2 | `init_rSpace_pot.par` (and `init_rSpace_pot_spin.par` if spin-polarized) | The tabulated real-space potential $V(r)$, Fourier-transformed to $v(q)$ **in-code** via `pp_func.qSpacePot_ft` ($v(q)=\frac{4\pi}{q}\int V(r)\sin(qr)\,r\,dr$), then used as in row 1. |
+| 3 | `init_PPmodel.pth` | The saved neural-network weights are loaded and evaluated (`init_spinModel.pth` too, if spin-polarized). |
+| 4 | *(none of the above)* | The analytic Zunger form is evaluated directly from `init_<atom>Params.par` (the `model=None` / `NN_locbool=False` path). |
+
+Outputs are written with the intuitive `evalBS_*` prefix: `evalBS_BS_sys<i>.dat` (the band structures), `evalBS_plotBS.pdf`/`.png` (the plot), and `evalBS_qSpace_pot.dat` (the $v(q)$ actually used). See [Output Data Description](outputs.md).
+
+!!! note "Long-range tail convention"
+    The tabulated table is treated as the **short-range** form factor: the Hamiltonian still adds the analytic long-range Coulomb tail from the 5th local parameter `ppParams[4]` (per species), exactly as it does for a trained NN. This matches what `write_PP_qSpace` exports (it dumps `model(q)` without the tail). **If your supplied table is already the full potential**, set that species' `ppParams[4] = 0` so no extra tail is added.
+
+!!! note "Spin-polarized potentials"
+    Set `tot_magnetization != 0` to evaluate spin-resolved bands ($V_\uparrow = V_0 + b$, $V_\downarrow = V_0 - b$). The `*_spin` file supplies the spin field $b$: the native `write_PP_qSpace_spin` layout (`V0`, `b`, `Vup`, `Vdn` columns) is read directly, and a `Vup`/`Vdn`-only table is accepted too ($V_0=\tfrac12(V_\uparrow+V_\downarrow)$, $b=\tfrac12(V_\uparrow-V_\downarrow)$).
+
+!!! warning "Real-space grid convergence"
+    When evaluating from a real-space potential, make sure $V(r)$ is tabulated on a **uniform, well-converged** $r$-grid that has decayed to zero before the cutoff. High-frequency / small-$q$ (near-DC) features are the first to be lost on a coarse grid; the Fourier transform warns if the supplied grid is non-uniform. Our smooth pseudopotentials transform cleanly, but a coarse grid will visibly degrade the bands.
+
+`eval_bands_only` assumes `local_env_corr = 0` (the supplied potential is the full per-type local form factor); it raises a clear error otherwise.
+
 ### Hybrid workflows
 
 - Users can connect a chain of Zunger initialization, Monte Carlo fitting, and gradient-based training of NN local potentials by reusing the `final_pot*`, `epoch_<N>_*`, or `mc_checkpoint.pth` files as the initialization files for the next stage.
@@ -148,7 +174,7 @@ Choosing the initial parameters to the neural network pseudopotential is very im
     | `init_Zunger_scheduler_gamma` | float | Optional | Multiplicative LR decay during initialization. |
     | `init_Zunger_plotEvery` | int | Optional | Interval (epochs) for saving `initZunger_plotPP.*` diagnostics. |
 
-3. **Fit to tabulated $v(G)$** — Supplying `init_qSpace_pot.par` bypasses the analytic form; the NN will learn the provided reciprocal-space table during initialization. This option is well suited for initializing the semi-empirical pseudopotential from ab initio pseudopotential references or a known function. 
+3. **Fit to tabulated $v(G)$** — Supplying `init_qSpace_pot.par` bypasses the analytic form; the NN will learn the provided reciprocal-space table during initialization. This option is well suited for initializing the semi-empirical pseudopotential from ab initio pseudopotential references or a known function. (To use a tabulated $v(q)$ or $V(r)$ **directly, with no NN fit at all**, see the [`eval_bands_only`](#direct-band-structure-from-a-given-potential-no-training-eval_bands_only) workflow instead.)
 4. **He/Kaiming or Xavier initialization** — If `PPmodel` is one of the `Net_*HeInit*` or `Net_*xavier*` classes and `init_Zunger_num_epochs = 0`, the network relies solely on the underlying torch initializer. This is useful for cases when no analytic prior exists. 
 5. **Randomized CELU variants** — Setting `PPmodel = Net_celu_RandInit*` samples weights from a custom normal distribution, allowing truly random weights for uncertainty estimation.
 
@@ -159,7 +185,7 @@ DeepPseudopot's main driver (`main.py`) advances through the following stages. P
 
 1. **Configuration Ingest** – Parse `NN_config.par`, validate mutually exclusive toggles (Monte Carlo vs. gradient, SO flags, etc.), and record global settings. Load the structural and spectral inputs for each system (`system_X.par`, `input_X.par`, `kpoints_X.par`, `expBandStruct_X.par`, optional weights) and construct `BulkSystem` objects while preserving atom ordering. Refer to [Input Data Description](inputs.md) for the companion files expected alongside the config.
 2. **Model Instantiation and Initialization** – Build the neural network architecture specified by `PPmodel`/`hiddenLayers` and prepare it for either analytic or NN-based optimization. Initialize the model from `init_PPmodel.pth`, `init_qSpace_pot.par`, or by fitting analytic Zunger parameters (`init_<atom>Params.par`). Output artefacts such as `initZunger_plotPP.*` are generated here.
-3. **Baseline Evaluation** – Compute the band structure of the initialized potential and write `oldFunc_plotBS.pdf` / `initZunger_plotBS.pdf` for reference.
+3. **Baseline Evaluation** – Compute the band structure of the initialized potential and write `oldFunc_plotBS.pdf` / `initZunger_plotBS.pdf` for reference. When `eval_bands_only = 1`, the driver instead builds the local potential from the given source (tabulated $v(q)$ / $V(r)$, saved NN, or analytic Zunger), writes the band structure to `evalBS_*`, and **returns here without entering the optimization loop**.
 4. **Optimization Loop** – Depending on `NN_config.par`, run gradient-based training mode (`bandStruct_train_GPU`, `max_num_epochs > 0`, `mc_bool = 0`) or Monte Carlo mode (`runMC_NN`, `mc_bool = 1`), producing `epoch_<N>_*`, `training_cost.dat`, or `mc_checkpoint.pth` outputs.
 5. **Fourier Transform & Export** – Outputs real- and reciprocal-space potentials via `FT_converge_and_write_pp` and `write_PP_qSpace` (`*_pot.dat`, `*_qSpace_pot.dat`).
 6. **Post-processing & cleanup** – Generate optional animations with `genMovie`, remove temporary MC plots, and release shared-memory caches before exit.

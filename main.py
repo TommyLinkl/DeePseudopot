@@ -23,6 +23,7 @@ from utils.init_NN_train import init_ZungerPP, init_ZungerPP_spin, init_optimize
 from utils.init_LSD_train import init_LSD_PP
 from utils.NN_train import weighted_mse_bandStruct, weighted_mse_energiesAtKpt, weighted_relative_mse_bandStruct, weighted_relative_mse_energiesAtKpt, bandStruct_train_GPU, evalBS_noGrad, runMC_NN, write_PP_qSpace, write_PP_qSpace_spin
 from utils.ham import initAndCacheHams, set_LSDModels
+from utils.eval_bands import run_eval_bands_only
 from utils.genMovie import genMovie
 from utils.profiling import PROF, benchmark_eigensolve, estimate_peak_memory
 from utils.threads import available_cpus, plan_blas_threads, set_process_threads
@@ -50,11 +51,13 @@ def main(inputsFolder = 'inputs/', resultsFolder = 'results/'):
     # The k-point workers pick up blas_threads via the mp.Pool initializer
     # (utils.threads.pool_worker_init); the serial path (num_cores==0) gets the
     # threads in THIS process, set after the SO/NL init phase below.
-    avail = available_cpus()
+    avail = available_cpus()                       # physical cores (SMT siblings collapsed)
+    avail_logical = available_cpus(logical=True)   # raw logical CPUs, for reporting
     blas_threads = plan_blas_threads(NNConfig['num_cores'], NNConfig.get('num_threads', 0), avail)
     NNConfig['blas_threads_per_worker'] = blas_threads
     ncore_eff = max(1, NNConfig['num_cores'])
-    print(f"\n[threads] available CPUs (affinity) = {avail}")
+    smt_note = f" ({avail_logical} logical; SMT siblings not counted -- they share FP units)" if avail_logical != avail else ""
+    print(f"\n[threads] available CPUs = {avail} physical cores{smt_note}")
     print(f"[threads] k-point processes (num_cores) = {NNConfig['num_cores']}  "
           f"x  lin.alg threads/process = {blas_threads}  "
           f"=  {ncore_eff * blas_threads} CPUs used")
@@ -135,6 +138,25 @@ def main(inputsFolder = 'inputs/', resultsFolder = 'results/'):
         _ndim = 2 * _nbv if hams[0].spinor else _nbv
         benchmark_eigensolve(_ndim)
 
+    # --- Direct band-structure evaluation, no training (eval_bands_only) -----
+    # Build the local potential from the initialized source (tabulated q-space /
+    # real-space table, saved NN, or analytic Zunger PPparams), evaluate the band
+    # structure(s) with no gradient, write them out, and STOP before any fitting.
+    if NNConfig.get('eval_bands_only', False):
+        run_eval_bands_only(inputsFolder, resultsFolder, NNConfig, hams, systems,
+                            cachedMats_info, atomPPOrder,
+                            default_PPmodel=PPmodel, default_spinModel=spinModel)
+        # Free shared-memory SO/NL caches (mirrors the cleanup at the end of main).
+        if shm_dict_SO is not None:
+            for shm in shm_dict_SO.values():
+                shm.close()
+                shm.unlink()
+        if shm_dict_NL is not None:
+            for shm in shm_dict_NL.values():
+                shm.close()
+                shm.unlink()
+        return
+
     if NNConfig['local_env_corr']:
         # Initialize the LSD correction to the potential differences
         LSDmodels, LSD_PPFunc_val = init_LSD_PP(inputsFolder, LSDmodels, systems, atomPPOrder, NNConfig, resultsFolder, force_retrain=NNConfig["init_LSD_force_retrain"])
@@ -164,7 +186,7 @@ def main(inputsFolder = 'inputs/', resultsFolder = 'results/'):
     PROF.report("EVAL PROFILE (initial no-grad band structure)", reset=True)
 
     print("Converge the pseudopotentials in the real and reciprocal space for the initialized NN. ")
-    Rmax = 30.0
+    Rmax = 300.0
     qmax = np.array([40.0])
     nQGrid = np.array([4096, 8192])
     nRGrid = np.array([4096, 8192])

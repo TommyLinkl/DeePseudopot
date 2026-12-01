@@ -166,15 +166,79 @@ class Hamiltonian:
         #
         # "matGroupTypes[g]" is the atom type whose prefactor multiplies group g's
         # matrix; "atomToGroup[alpha]" maps an atom to the matrix slot it fills.
+        #
+        # group_by_nonlocal (value-based grouping) is a strict refinement of
+        # group_by_type: it collapses atoms that carry DIFFERENT type labels but
+        # IDENTICAL SO/NL prefactors (indices 5,6,7) into one matrix slot. This is
+        # exactly the use case of a supercell whose atoms learn distinct LOCAL
+        # potentials (hence distinct labels Br0, Br1, ...) yet share one non-local
+        # / spin-orbit potential per element: Br0..Brn -> one group, Pb0..Pbn ->
+        # one group, etc. The exactness condition (identical prefactors within a
+        # group) is enforced by construction because the group KEY *is* the
+        # (5,6,7) triple. Grouping uses the full triple, so two atoms that share
+        # NL but differ in SOC (or vice versa) are kept separate -- conservative
+        # and always exact. See _nonlocal_group_key / _nonlocal_prefactors.
         self.group_by_type = bool(self.NNConfig.get('group_by_type', True))
+        self.group_by_nonlocal = bool(self.NNConfig.get('group_by_nonlocal', False))
+        # Tolerance for deciding two prefactor triples are "the same" (grouping)
+        # and for deciding a triple is all-zero (the zero-matrix shortcut below).
+        self.nl_group_tol = float(self.NNConfig.get('nonlocal_group_tol', 1e-8))
         atomTypesList = list(self.system.atomTypes)
-        if self.group_by_type:
+
+        # Gradient training of the SO/NL prefactors (nonlocal_grad) makes each
+        # label's PPparams an independently-optimized autograd leaf. Value-based
+        # grouping across distinct labels would then be based on a snapshot that
+        # the optimizer can pull apart (e.g. Br0 and Br1 drifting to different SOC
+        # values), silently breaking the group's exactness. Refuse the unsound
+        # combination rather than produce wrong matrices; type-grouping (one group
+        # per label) is the correct mode when the prefactors are being trained.
+        if self.group_by_nonlocal and self.NNConfig.get('nonlocal_grad', False):
+            raise ValueError(
+                "group_by_nonlocal and nonlocal_grad cannot both be enabled: value-"
+                "based SO/NL grouping merges distinct atom labels that share their "
+                "non-local/spin-orbit prefactors, but nonlocal_grad optimizes each "
+                "label's prefactors independently and would pull the merged atoms "
+                "apart. Disable one of them.")
+
+        if self.group_by_nonlocal:
+            self.matGroupTypes = []                                   # representative label per group
+            self.atomToGroup = []
+            _key_to_group = {}
+            for t in atomTypesList:
+                key = self._nonlocal_group_key(t)
+                if key not in _key_to_group:
+                    _key_to_group[key] = len(self.matGroupTypes)
+                    self.matGroupTypes.append(t)
+                self.atomToGroup.append(_key_to_group[key])
+        elif self.group_by_type:
             self.matGroupTypes = list(dict.fromkeys(atomTypesList))  # distinct types, first-appearance order
             self.atomToGroup = [self.matGroupTypes.index(t) for t in atomTypesList]
         else:
             self.matGroupTypes = atomTypesList                       # one group per atom (legacy)
             self.atomToGroup = list(range(len(atomTypesList)))
         self.nMatGroups = len(self.matGroupTypes)
+
+        # Zero-matrix shortcut: a group whose SO/NL prefactors (indices 5,6,7) are
+        # all zero contributes an identically-zero matrix to the Hamiltonian. Flag
+        # such groups so (a) the expensive per-atom integral fill is skipped in
+        # init{SO,NL}mat_fast_oneKpt (the pre-allocated np.zeros slot is left
+        # untouched) and (b) they are skipped in the buildSOmat/buildNLmat inner
+        # loop. This is only sound when the prefactors are fixed constants: with
+        # nonlocal_grad on, a currently-zero prefactor may train away from zero, so
+        # the shortcut is disabled (the matrices must be built for real).
+        nl_trainable = bool(self.NNConfig.get('nonlocal_grad', False))
+        self.zeroMatGroup = [
+            (not nl_trainable) and self._is_zero_nonlocal(t)
+            for t in self.matGroupTypes
+        ]
+
+        if self.group_by_nonlocal and (self.SObool or self.NLbool):
+            nZero = sum(self.zeroMatGroup)
+            print(f"[SO/NL grouping] group_by_nonlocal ON (iSystem={self.iSystem}): "
+                  f"{len(atomTypesList)} atom labels -> {self.nMatGroups} matrix "
+                  f"groups ({nZero} zero, built as zero tensors). "
+                  f"Representatives: {[str(t) for t in self.matGroupTypes]}.",
+                  flush=True)
 
         # Disk-backed cache (low_mem): when on, the per-k-point SO/NL matrices are
         # written to .npy files under './<mat_cache_dir>/' (labeled by the per-job
@@ -283,6 +347,29 @@ class Hamiltonian:
         if model is not None:
             model.to(device)
         
+
+    def _nonlocal_prefactors(self, atomType):
+        """The (SOC, NL1, NL2) prefactors (PPparams indices 5,6,7) that scale an
+        atom's cached SO/NL matrices. Returned as plain python floats; detaches a
+        snapshot when the params are autograd leaves. Two atoms may share a matrix
+        group iff these three values match (see _nonlocal_group_key)."""
+        p = self.PPparams[atomType]
+        return (float(p[5]), float(p[6]), float(p[7]))
+
+    def _nonlocal_group_key(self, atomType):
+        """Grouping key for value-based SO/NL grouping: the (5,6,7) prefactor
+        triple quantized to self.nl_group_tol so atoms whose params agree to
+        within tolerance land in the same group. Same-element atoms written from
+        the same init_*Params.par values compare exactly; the tolerance only
+        guards against float round-trip noise."""
+        tol = self.nl_group_tol
+        return tuple(round(v / tol) for v in self._nonlocal_prefactors(atomType))
+
+    def _is_zero_nonlocal(self, atomType):
+        """True when an atom's SO/NL prefactors (indices 5,6,7) are all zero to
+        within self.nl_group_tol, i.e. it contributes no SO/NL matrix at all."""
+        tol = self.nl_group_tol
+        return all(abs(v) <= tol for v in self._nonlocal_prefactors(atomType))
 
     def _deformed_cache_key(self, kidx, scale):
         return (int(kidx), float(scale))
@@ -570,6 +657,89 @@ class Hamiltonian:
         return Htot
 
  
+    def _lsd_is_rspace(self):
+        """True when the LSD nets were trained in real space (init_LSD_train_space
+        = rspace): their output is Delta v(r), so both the local potential
+        (buildVlocMat) and the e-ph coupling (buildCouplingMats/compute_dV_dn) must
+        forward-FT r -> q rather than evaluate the net at reciprocal q."""
+        return str(self.NNConfig.get('init_LSD_train_space', 'qspace')).lower() == 'rspace'
+
+    def _lsd_rspace_grids(self):
+        """Lazily build & cache the (r-grid, uniform q-grid) used to turn a
+        real-space-trained LSD net into a q-space form factor. The r-grid matches
+        the pretraining target grid (pot_r_* : [0, 15] Bohr, 2048 pts) so the FT
+        reproduces the same q-space correction the net was trained to represent;
+        the q-grid is a fine uniform grid we FT onto once per atom and then
+        linearly interpolate at the actual |G_i - G_j| values."""
+        if getattr(self, "_lsd_rGrid", None) is None:
+            self._lsd_rGrid = torch.linspace(0.0, 15.0, 2048, dtype=torch.float64)
+            self._lsd_qGrid = torch.linspace(0.0, 41.0, 8192, dtype=torch.float64)
+        return self._lsd_rGrid, self._lsd_qGrid
+
+    def _lsd_dVdn_rspace(self, atomType, N_alpha, qvals):
+        """Descriptor Jacobian d Delta v(q)/dN for a real-space-trained LSD net,
+        the rspace counterpart of compute_dV_dn (used by the e-ph coupling chain
+        rule, Term 2). Delta v(q) = qSpacePot_ft(r, net([N,r]), q) is LINEAR in the
+        r-space output, so
+            d Delta v(q)/dN_a = qSpacePot_ft(r, d net([N,r])/dN_a, q).
+        (1) get the per-r Jacobian J[i,a] = d net([N,r_i])/dN_a in ONE backward pass
+        (each r sample owns its copy of N -- exactly the trick the q-space path uses
+        over q), then (2) apply the SAME forward FT + linear interpolation used for
+        the form factor (_lsd_qspace_formfactor), column by column, onto |G_i-G_j|.
+        Grids are shared with the form factor so Term 1 and Term 2 are consistent."""
+        rGrid, qGrid = self._lsd_rspace_grids()
+        r  = rGrid.to(qvals.dtype)
+        qG = qGrid.to(qvals.dtype)
+        nr = r.shape[0]
+        with torch.enable_grad():
+            N_rep = N_alpha.detach().view(1, -1).expand(nr, -1).clone().requires_grad_(True)  # (nr, n_descr)
+            x     = torch.cat([N_rep, r.view(-1, 1)], dim=1)
+            dv_r  = self.LSDmodels[atomType](x).view(-1)                       # (nr,)
+            # row i = d dv_r[i]/dN because dv_r[i] depends only on N_rep[i,:] (and r_i)
+            J = torch.autograd.grad(dv_r.sum(), N_rep, create_graph=False)[0]  # (nr, n_descr)
+        # forward spherical FT of every descriptor-derivative column onto qG
+        #   V(q) = 4*pi/q * sum_i J[i,:] r_i sin(q r_i) dr        (q > 0)
+        #   V(0) = 4*pi     * sum_i J[i,:] r_i^2 dr
+        dr = r[1] - r[0]
+        S  = torch.sin(torch.outer(qG, r))                                    # (nqg, nr)
+        M_qa = S @ (J * (r * dr).view(-1, 1))                                 # (nqg, n_descr)
+        dvq_grid = torch.empty_like(M_qa)
+        nz = qG > 1e-10
+        dvq_grid[nz]  = (4.0 * torch.pi / qG[nz]).view(-1, 1) * M_qa[nz]
+        dvq_grid[~nz] = 4.0 * torch.pi * (J * (r * r * dr).view(-1, 1)).sum(dim=0)   # q=0 limit
+        # linear interpolation of each column at the |G_i - G_j| values
+        qcol = qvals.view(-1).clamp(float(qG[0]), float(qG[-1]))
+        idx  = torch.searchsorted(qG, qcol, right=True).clamp(1, qG.numel() - 1)
+        w    = ((qcol - qG[idx - 1]) / (qG[idx] - qG[idx - 1])).view(-1, 1)
+        return dvq_grid[idx - 1] * (1 - w) + dvq_grid[idx] * w                # (M, n_descr)
+
+    def _lsd_qspace_formfactor(self, atomType, N_alpha, q):
+        """q-space LSD form factor for one atom whose net was trained in REAL space
+        (init_LSD_train_space = 'rspace'). The net maps [N, r] -> Delta v(r); we
+        forward spherical-FT that to
+            Delta v(q) = 4*pi/q * INT_0^inf r Delta v(r) sin(q r) dr
+        (utils.pp_func.qSpacePot_ft -- the exact transform the pretraining
+        diagnostics use, see init_LSD_train._plot_lsd_results) on a fine uniform
+        q-grid, then linearly interpolate onto the requested |G_i - G_j| column q.
+
+        This is both correct (an r-net evaluated directly at reciprocal q is
+        meaningless) and far lighter than the q-space path: the net is evaluated on
+        the (2048,) r-grid, not on the (nbv*nbv,) q-column."""
+        rGrid, qGrid = self._lsd_rspace_grids()
+        r  = rGrid.to(q.dtype)
+        qG = qGrid.to(q.dtype)
+        N_r  = N_alpha.view(1, -1).repeat(r.shape[0], 1)
+        x    = torch.cat([N_r, r.view(-1, 1)], dim=1)
+        dv_r = self.LSDmodels[atomType](x).view(-1)        # Delta v(r), envelope applied
+        dv_qG = qSpacePot_ft(r, dv_r, qG)                  # Delta v(q) on uniform grid
+        # linear interpolation of dv_qG at the |G_i - G_j| values.
+        qcol = q.view(-1).clamp(min=float(qG[0]), max=float(qG[-1]))
+        idx  = torch.searchsorted(qG, qcol, right=True).clamp(1, qG.numel() - 1)
+        q0, q1 = qG[idx - 1], qG[idx]
+        f0, f1 = dv_qG[idx - 1], dv_qG[idx]
+        dvq = f0 + (qcol - q0) / (q1 - q0) * (f1 - f0)
+        return dvq.view(-1, 1)
+
     def buildVlocMat(self, addMat=None):
         """
         Computes the local potential, either using the algebraic form
@@ -582,13 +752,30 @@ class Hamiltonian:
         gdiff = torch.stack([self.basis] * nbv, dim=1 ) - self.basis.repeat(nbv,1,1)
         q = torch.norm(gdiff, dim=2).view(-1,1)
 
+        # Every local form factor -- the base PP net, the spin field, and the LSD
+        # environment correction -- depends on q = |G_i - G_j| only, a SCALAR. On a
+        # plane-wave basis the nbv*nbv q-column has far fewer DISTINCT values than
+        # entries (differences of grid vectors fall on a few thousand shells), so we
+        # evaluate each net on the UNIQUE q's and scatter the result back through the
+        # inverse index. Reconstruction is a plain gather (q_unique[q_inv] == q
+        # bit-for-bit, so the form factors are reproduced to machine precision), and
+        # gradients w.r.t. net weights flow through the gather unchanged. The win is
+        # decisive for the per-atom LSD net (evaluated once per atom): it turns an
+        # O(nbv^2) forward -- which materializes an (nbv^2, n_descr) input and OOMs
+        # the qspace LSD path across the k-point workers -- into O(nUniqueQ), i.e.
+        # a few thousand rows. q is built from the fixed reciprocal basis (atom
+        # positions enter only the structure factor below), so it never requires
+        # grad and torch.unique is safe here.
+        q_flat = q.view(-1)
+        q_unique, q_inv = torch.unique(q_flat, return_inverse=True)
+        q_unique = q_unique.view(-1, 1)
 
         def compute_atomFF():
-            return self.model(q)
+            return self.model(q_unique)
 
         def compute_b():
             # spin/exchange field b(q); same form-factor shape as compute_atomFF
-            return self.spinModel(q)
+            return self.spinModel(q_unique)
 
         if addMat is not None:
             if self.spinor:
@@ -607,16 +794,18 @@ class Hamiltonian:
         # avoids rebuilding NAtoms identical copies of the autograd subgraph,
         # which would otherwise make the compute-graph memory scale linearly
         # with the number of atoms. Per-atom code just slices the right column.
+        # Each net is evaluated on the unique q's, then expanded back to the full
+        # (nbv*nbv, nType) form-factor column via the inverse index (q_inv).
         if self.NN_locbool:
             if self.NNConfig['checkpoint'] == 0:
-                atomFF_full = self.model(q)
+                atomFF_full = self.model(q_unique)[q_inv]
             elif self.NNConfig['checkpoint'] == 1:
-                atomFF_full = checkpoint(compute_atomFF, use_reentrant=False)
+                atomFF_full = checkpoint(compute_atomFF, use_reentrant=False)[q_inv]
         if self.magBool:
             if self.NNConfig['checkpoint'] == 0:
-                bff_full = self.spinModel(q)
+                bff_full = self.spinModel(q_unique)[q_inv]
             elif self.NNConfig['checkpoint'] == 1:
-                bff_full = checkpoint(compute_b, use_reentrant=False)
+                bff_full = checkpoint(compute_b, use_reentrant=False)[q_inv]
 
         # The local-potential matrix element is
         #     V_{ij} = sum_alpha atomFF_{type(alpha)}(|G_i-G_j|) * sfact_alpha,
@@ -683,6 +872,15 @@ class Hamiltonian:
             # Per-atom path: the LSD correction depends on each atom's local
             # environment (N_alpha), so atomFF is NOT shared across same-type atoms
             # and the structure-factor sum cannot be collapsed by type.
+            #
+            # Two LSD flavours (init_LSD_train_space):
+            #   'qspace' (default): the net directly outputs the q-space form factor
+            #     Delta v(q); feed [N_alpha, q].
+            #   'rspace': the net outputs Delta v(r); we forward-FT it to q-space
+            #     (_lsd_qspace_formfactor). An r-net evaluated at reciprocal q would
+            #     be meaningless, so this branch is required for band-structure
+            #     prediction from real-space-trained LSD nets.
+            lsd_rspace = str(self.NNConfig.get('init_LSD_train_space', 'qspace')).lower() == 'rspace'
             for alpha in range(self.system.getNAtoms()):
                 atomType = self.system.atomTypes[alpha]
                 thisAtomIndex = type_index(atomType)
@@ -694,9 +892,17 @@ class Hamiltonian:
                 descriptors = self.system.env_descriptors[atomType]
                 indx_alpha = torch.where(self.system.atom_indices[atomType] == alpha)[0].squeeze(0)
                 N_alpha = descriptors[indx_alpha, :]
-                N_alphas = N_alpha.repeat(q.shape[0], 1)
-                x_input = torch.cat([N_alphas, q], dim=1)
-                atomFF = atomFF + self.LSDmodels[atomType](x_input).view(nbv, nbv)
+                # Evaluate the LSD net on the UNIQUE q's for this atom (its
+                # descriptor N_alpha is constant across the whole q-column, so the
+                # correction depends on q alone), then scatter back with q_inv.
+                if lsd_rspace:
+                    dvq_u = self._lsd_qspace_formfactor(atomType, N_alpha, q_unique).view(-1)
+                    atomFF = atomFF + dvq_u[q_inv].view(nbv, nbv)
+                else:
+                    N_alphas = N_alpha.repeat(q_unique.shape[0], 1)
+                    x_input = torch.cat([N_alphas, q_unique], dim=1)
+                    dvq_u = self.LSDmodels[atomType](x_input).view(-1)
+                    atomFF = atomFF + dvq_u[q_inv].view(nbv, nbv)
 
                 add_contribution(atomFF, sfact, thisAtomIndex)
         else:
@@ -967,6 +1173,11 @@ class Hamiltonian:
                             np.stack([gjkp]*nbv, axis=0), axisa=-1, axisb=-1, axisc=-1)
         
         for alpha in range(self.system.getNAtoms()):
+            # Zero SO/NL prefactors -> this atom's group matrix is identically
+            # zero. Skip the structure-factor accumulation entirely; the slot was
+            # pre-allocated as np.zeros and is left untouched (see zeroMatGroup).
+            if self.zeroMatGroup[self.atomToGroup[alpha]]:
+                continue
             gdiffDotTau = gdiff * self.system.atomPos[alpha]
             gdiffDotTau = np.sum(gdiffDotTau.numpy(force=True), axis=2)
             sfact_re = 1 / self.system.getCellVolume() * np.cos(gdiffDotTau)
@@ -1269,12 +1480,17 @@ class Hamiltonian:
         prefactor[ids] = 12.0 * np.pi / denom[ids]
 
         for alpha in range(self.system.getNAtoms()):
+            # Zero SO/NL prefactors -> this atom's group matrix is identically
+            # zero. Skip the structure-factor accumulation entirely; the slot was
+            # pre-allocated as np.zeros and is left untouched (see zeroMatGroup).
+            if self.zeroMatGroup[self.atomToGroup[alpha]]:
+                continue
             gdiffDotTau = gdiff * self.system.atomPos[alpha]
             gdiffDotTau = np.sum(gdiffDotTau.numpy(force=True), axis=2)
             sfact_re = 1 / self.system.getCellVolume() * np.cos(gdiffDotTau)
             sfact_im = 1 / self.system.getCellVolume() * np.sin(gdiffDotTau)
-            
-        
+
+
             # This potential is block diagonal on spin AND identical in both spin
             # blocks. The destination array is sized 2*nbv when self.spinor (fill
             # both the up-up and dn-dn blocks) and nbv otherwise (fill the single
@@ -1331,6 +1547,10 @@ class Hamiltonian:
             SOmatf = torch.zeros([2*nbv, 2*nbv], dtype=torch.complex128)
         
         for g in range(self.nMatGroups):
+            # Zero-prefactor group contributes nothing; its cached matrix is zero
+            # and stays zero (only sound with fixed prefactors; see zeroMatGroup).
+            if self.zeroMatGroup[g]:
+                continue
             if isinstance(SOmats_kidx[g], torch.Tensor):
                 tmp = SOmats_kidx[g]
             else:
@@ -1375,6 +1595,10 @@ class Hamiltonian:
             NLmatf = torch.zeros([ndim, ndim], dtype=torch.complex128)
         
         for g in range(self.nMatGroups):
+            # Zero-prefactor group contributes nothing; its cached matrix is zero
+            # and stays zero (only sound with fixed prefactors; see zeroMatGroup).
+            if self.zeroMatGroup[g]:
+                continue
             if isinstance(NLmats_kidx[g,0], torch.Tensor):
                 tmp1 = NLmats_kidx[g,0]
             else:
@@ -1960,20 +2184,46 @@ class Hamiltonian:
         q = torch.norm(gqDiff, dim=2).view(-1,1)
 
         if self.NNConfig["local_env_corr"]:
-            # Precompute the necessary chain rule elements for DeltaV derivative coupling
-            dv_lsd_dR_all = []
+            # ----------------------------------------------------------------- #
+            # LSD (environment-dependent) contribution to dV/dR.
+            #
+            # The local correction Delta v_beta depends on atom beta's descriptor
+            # N_beta, which in turn depends on the positions of EVERY atom within
+            # beta's receptive field. So on top of the usual structure-factor
+            # derivative (nonzero only for beta == alpha, and carrying the
+            # +i*Q_gamma prefactor) there is a chain-rule term summed over ALL
+            # beta and WITHOUT that prefactor:
+            #
+            #   dV^lsd/dR_{alpha,gamma} = (1/Omega) sum_beta e^{i Q.tau_beta}
+            #        sum_a  (d Delta v_beta / d N_{beta,a}) (d N_{beta,a}/dR_{alpha,gamma})
+            #
+            #   * d Delta v_beta / d N_beta   -> from the LSD net   (compute_dV_dn)
+            #   * d N_{beta,a} / d R_{alpha,gamma} -> descriptor Jacobian
+            #                                        (self.system.dN_dR)
+            #
+            # Precompute, once per beta (independent of the derivative atom alpha):
+            #   structFactBeta[beta] : (nbv, nbv)  (1/Omega) e^{i Q.tau_beta}
+            #   dVdN_beta[beta]      : (nbv*nbv, n_descr)  d Delta v_beta(Q)/dN_beta
+            #   typeIdx_beta[beta]   : (atomType, local index within that type)
+            # The dN_dR gather (which needs alpha, gamma) is done in the loop below.
+            if getattr(self.system, "dN_dR", None) is None:
+                self.system.compute_descriptor_gradients(
+                    backend=self.NNConfig.get("descriptor_backend", "mace"))
+
             structFactBeta = []
+            dVdN_beta      = []
+            typeIdx_beta   = []
             for beta in range(self.system.getNAtoms()):
                 gqDiffDotBeta = torch.sum(gqDiff * self.system.atomPos[beta], axis=2)
-                tmpStructFact = (1.0 / self.system.getCellVolume()) * (torch.cos(gqDiffDotBeta) + 1j * torch.sin(gqDiffDotBeta))
-                structFactBeta.append(tmpStructFact)
+                structFactBeta.append((1.0 / self.system.getCellVolume())
+                                      * (torch.cos(gqDiffDotBeta) + 1j * torch.sin(gqDiffDotBeta)))
 
                 LSD_atomType = self.system.atomTypes[beta]
                 indx_beta    = torch.where(self.system.atom_indices[LSD_atomType] == beta)[0].squeeze(0).item()
                 N_beta       = self.system.env_descriptors[LSD_atomType][indx_beta].unsqueeze(0)  # (1, n_descr)
 
-                dv_lsd_dR = self.compute_dv_lsd_dR(LSD_atomType, N_beta, q, self.system.atomPos)
-                dv_lsd_dR_all.append(dv_lsd_dR)
+                dVdN_beta.append(self.compute_dV_dn(LSD_atomType, N_beta, q))    # (nbv*nbv, n_descr)
+                typeIdx_beta.append((LSD_atomType, indx_beta))
 
         for alpha, gamma in atomgammaidxs:
             atomType = self.system.atomTypes[alpha]
@@ -2017,68 +2267,47 @@ class Hamiltonian:
             atomFF.to(torch.complex128)
             atomFF = structFact * atomFF
 
-            atomFF_LSD = torch.zeros_like(atomFF)
+            # --- Term 1: structure-factor derivative (carries the +i*Q_gamma
+            # prefactor). This is v0 of atom alpha plus, when the LSD correction is
+            # on, the LSD form factor of the derivative atom alpha itself. Only
+            # beta == alpha contributes here because only tau_alpha carries R_alpha.
+            atomFF_term1 = atomFF                                    # (nbv, nbv) = structFact_alpha * v0
             if self.NNConfig["local_env_corr"]:
-                descriptors = self.system.env_descriptors[atomType]
-                indx_alpha = torch.where(self.system.atom_indices[atomType] == alpha)[0].squeeze(0)
-                N_alpha = descriptors[indx_alpha, :]
-                
-                N_alphas = N_alpha.repeat(q.shape[0], 1)
-                
-                x_input = torch.cat([N_alphas, q], dim=1)
-                
-                delta_v_alpha = self.LSDmodels[atomType](x_input).view(nbv, nbv)
+                descriptors   = self.system.env_descriptors[atomType]
+                indx_alpha    = torch.where(self.system.atom_indices[atomType] == alpha)[0].squeeze(0)
+                if self._lsd_is_rspace():
+                    # r-net: FT Delta v(r) -> Delta v(q), same path as buildVlocMat
+                    delta_v_alpha = self._lsd_qspace_formfactor(atomType, descriptors[indx_alpha, :], q).view(nbv, nbv)
+                else:
+                    N_alpha       = descriptors[indx_alpha, :].repeat(q.shape[0], 1)
+                    x_input       = torch.cat([N_alpha, q], dim=1)
+                    delta_v_alpha = self.LSDmodels[atomType](x_input).view(nbv, nbv)
+                atomFF_term1  = atomFF_term1 + structFact * delta_v_alpha
 
-                atomFF_LSD += structFact * delta_v_alpha
+            dV_loc = prefactor * atomFF_term1
 
-                # --- Chain rule term ∂v/∂N * ∂N/∂R ---
+            # --- Term 2: descriptor chain rule (NO prefactor). Sum over every atom
+            # beta whose descriptor N_beta moves when the derivative atom alpha is
+            # displaced along gamma:
+            #   sum_beta structFactBeta[beta] * ( sum_a dDeltav_beta/dN_{beta,a}
+            #                                            * dN_{beta,a}/dR_{alpha,gamma} )
+            if self.NNConfig["local_env_corr"]:
                 for beta in range(self.system.getNAtoms()):
-                    atomFF_LSD += structFactBeta[beta] * dv_lsd_dR_all[beta][gamma]
-                    # Now we loop over all atoms... beta? Sorry, this notation is SUPER confusing.
-                    # In the mathematical documentation, we represent the local potential
-                    # V_loc(r) = \sum_\alpha v_\alpha(r). Alpha is an arbitrary atom index.
-                    # When we take a derivative, we take the derivative with respect to 
-                    # # a specific atom, \mu.
-                    # dV^loc(r)/dR_\mu = \sum_\alpha dv_\alpha(r)/dR_\mu. 
-                    # This derivative is only nonzero if \alpha = \mu, so we got used to writing
-                    # dV^loc(r)/dR_\alpha = dv_\alpha(r)/dR_\alpha. 
-                    # This is kind of sloppy notation. We should have written 
-                    # dV_loc(r)/dR_\mu = dv_\mu(r)/dR_\mu. 
-                    # Now we're getting kicked for it. In truth, the index "alpha" in this loop 
-                    # should be called "mu" because it is indexing the derivative atom R_\mu!
-                    # It never mattered before because we only ever needed one index anyway.
-                    # However, for the LSD potential
-                    # dV^lsd/dR_\mu = \sum_\alpha dv^lsd_\alpha(r)/dR_\mu
-                    # is NOT, I repeat, NOT just dV^lsd/dR_\mu = dv^lsd_\mu(r)/dR_\mu !
-                    # The LSD potential is pairwise, not independent, so there are contributions from
-                    # atoms other than \mu to its derivative. This "mu" vs. "alpha" distinction becomes important.
-                    # For legacy reasons, I will not change the above loop variable to "mu", even though
-                    # it is indexing over the derivative variable. I will leave it as alpha.
-                    # I will call the true "alpha" term "beta" because alpha was already taken)
-                    # i.e. \mu -> \alpha and \alpha -> \beta
-                    # Basically, the code can be understood by thinking about the derivative as
-                    # dV^lsd/dR_\alpha = \sum_\beta dv^lsd_\beta(r)/dR_\alpha
-                    # Now, for the LSD derivative, we need the chain rule term. In our new notation 
-                    # dv^lsd_\beta/dN_\beta \cdot dN_\beta/dR_\alpha.
-                    
-                    # This line is implementing the lookup for element
-                    # dN_\alpha/dR_{\mu\gamma}
-                    # But in out weird legacy indexing where \mu -> \alpha and \alpha -> \beta
-                    # dN_\beta/dR_{\alpha\gamma}
-                    # dN_dR = self.system.dG2_dR[beta, alpha, gamma]
-                    # if abs(dN_dR) < 1e-14:
-                    #     continue # skip atoms with zero contribution
-                    
-                    # Compute form factor term
-                    atomFF_LSD += structFactBeta[beta] * dv_lsd_dR_all[beta][gamma]
+                    tBeta, idxBeta = typeIdx_beta[beta]
+                    jac = self.system.dN_dR[tBeta][idxBeta, :, alpha, gamma]     # (n_descr,)
+                    if not torch.any(jac):
+                        continue                     # beta outside alpha's receptive field -> no contribution
+                    # (nbv*nbv, n_descr) @ (n_descr,) -> (nbv*nbv,) = dDeltav_beta(Q)/dR_{alpha,gamma}
+                    dDeltav_beta = (dVdN_beta[beta] @ jac.to(dVdN_beta[beta].dtype)).view(nbv, nbv)
+                    dV_loc = dV_loc + structFactBeta[beta] * dDeltav_beta
 
-            dV[:nbv, :nbv] = prefactor * (atomFF + atomFF_LSD)
+            dV[:nbv, :nbv] = dV_loc
 
             if self.spinor:
-                # local potential has delta function on spin --> block diagonal.
-                # The down block carries the same local form factor as the up
-                # block (no spin splitting in the coupling derivative here).
-                dV[nbv:, nbv:] = prefactor * (atomFF + atomFF_LSD)
+                # local potential is spin-diagonal --> block diagonal. The down
+                # block carries the same local derivative as the up block (no spin
+                # splitting in the local coupling derivative here).
+                dV[nbv:, nbv:] = dV_loc
 
             if self.SObool:
                 # SOC part
@@ -2109,36 +2338,34 @@ class Hamiltonian:
 
     def compute_dV_dn(self, atomType, N_alpha, qvals):
         """
-        Computes ∂v_lsd(q, N) / ∂N for each q point and each descriptor.
+        Per-q gradient of the LSD form factor w.r.t. the descriptor:
+            dV_dn[m, a] = d Delta v_lsd(q_m, N) / d N_a .
 
         Parameters
         ----------
         atomType : str
         N_alpha  : (1, n_descr) tensor — descriptor vector for this atom
-        qvals    : (nbv*nbv, 1) tensor — q grid
+        qvals    : (M, 1) tensor — q grid (M = nbv*nbv)
 
         Returns
         -------
-        dV_dn : (nbv*nbv, n_descr) tensor — gradient of network output w.r.t each descriptor
-        """
-        q = qvals.clone().detach().requires_grad_(True)   # (nbv*nbv, 1) — no grad needed on q
-        N = N_alpha.detach().requires_grad_(True)         # (1, n_descr) — leaf, grad w.r.t. this
-        N_rep = N.expand(q.shape[0], -1)                  # (nbv*nbv, n_descr)
-        print(f"N.requires_grad   = {N.requires_grad} {N.grad_fn}")
-        print(f"N_rep.requires_grad = {N_rep.requires_grad} {N.grad_fn}")
-        x_input = torch.cat([N_rep, q], dim=1)            # (nbv*nbv, n_descr + 1)
-        print(f"x_input.requires_grad = {x_input.requires_grad} {x_input.grad_fn}")
-        v = self.LSDmodels[atomType](x_input)             # (nbv*nbv, 1)
-        print(f"v.requires_grad   = {v.requires_grad} {v.grad_fn}")
-        dV_dn = torch.autograd.grad(
-            outputs      = v,                        # scalar
-            inputs       = N,
-            grad_outputs = torch.ones_like(v),
-            create_graph = False,
-            retain_graph = False
-        )[0]                                               # (1, n_descr)
+        dV_dn : (M, n_descr) tensor — row m is d Delta v(q_m)/dN.
 
-        return dV_dn                            # (n_descr,)
+        Efficiency: each q sample gets its OWN copy of N (N_rep, a leaf of shape
+        (M, n_descr) requiring grad). Because the network output v[m] depends only
+        on N_rep[m, :] (and q_m), grad(v.sum(), N_rep) yields exactly the per-sample
+        Jacobian rows in a SINGLE backward pass (no loop over the M matrix
+        elements, and no spurious sum over q that the previous version returned).
+        """
+        q     = qvals.detach()                                             # (M, 1)
+        if self._lsd_is_rspace():
+            # r-net: d Delta v(q)/dN via FT of the per-r descriptor Jacobian.
+            return self._lsd_dVdn_rspace(atomType, N_alpha, q)
+        N_rep = N_alpha.detach().expand(q.shape[0], -1).clone().requires_grad_(True)  # (M, n_descr)
+        x     = torch.cat([N_rep, q], dim=1)                              # (M, n_descr + 1)
+        v     = self.LSDmodels[atomType](x)                              # (M, 1)
+        dV_dn = torch.autograd.grad(v.sum(), N_rep, create_graph=False)[0]  # (M, n_descr)
+        return dV_dn
 
     def calcCouplings(self, qlist=None, atomgammaidxs=None, symm_equiv=None):
         """
@@ -2330,6 +2557,7 @@ class Hamiltonian:
         select_atomidx=None,
         select_gamma=None,
         base_vals=None,
+        recompute_descriptors=False,
     ):
         """
         Compute diagonal e-ph couplings using one-sided finite differences at Gamma (q=0).
@@ -2356,6 +2584,14 @@ class Hamiltonian:
           - select_atomidx: iterable of atom indices (or a single int) to include.
           - select_gamma: iterable of Cartesian directions (0,1,2) (or a single int).
           - base_vals: precomputed eigenvalues at Gamma (Hartree) to reuse.
+          - recompute_descriptors: when True (and local_env_corr is on), recompute
+            the environment descriptors on EACH displaced geometry before rebuilding
+            the Hamiltonian. This makes the finite difference capture the full LSD
+            dV/dR -- including the descriptor chain-rule term dDeltav/dN * dN/dR --
+            and is the ground-truth check for the analytic calcCouplings()/
+            buildCouplingMats() LSD path. Left False by default so the legacy
+            behavior (descriptors frozen at the base geometry, i.e. structure-factor
+            term only) is unchanged.
         """
         if not isinstance(self.system.idxVB, int):
             raise ValueError("need to specify vb index for diagonal coupling")
@@ -2453,6 +2689,17 @@ class Hamiltonian:
                 if debug:
                     print("Displaced atom position +delta (Bohr): " + f"{system_plus.atomPos[atomidx]}")
 
+                if recompute_descriptors and self.NNConfig.get("local_env_corr", False):
+                    # Rebuild N(R) at the displaced geometry so the FD sees the full
+                    # LSD dV/dR (structure-factor term + descriptor chain rule).
+                    # copy.copy is shallow, so detach these from the base system's
+                    # objects before overwriting them on the displaced copy.
+                    system_plus.env_descriptors = None
+                    system_plus.atom_indices    = None
+                    system_plus.dN_dR           = None
+                    system_plus.compute_descriptors(
+                        backend=self.NNConfig.get("descriptor_backend", "mace"))
+
                 ham_plus = Hamiltonian(
                     system_plus,
                     self.PPparams,
@@ -2488,31 +2735,6 @@ class Hamiltonian:
 
         return ret_dict
 
-    def compute_dv_lsd_dR(self, atomType, N_alpha, qvals, atomPos):
-        """
-        Computes ∂v_lsd(q, N_alpha) / ∂N_alpha
-        N_alpha: scalar (float)
-        qvals: (nbv*nbv, 1) tensor
-        Returns (nbv, nbv) tensor
-        """
-        
-        q = qvals.clone().detach().requires_grad_(True)
-        N = N_alpha.repeat(q.shape[0], 1)
-        print(f"q {q.shape}")
-        print(f"N {N.shape}")
-        x_input = torch.cat([N, q], dim=1)
-        v = self.LSDmodels[atomType](x_input)
-        
-        dv_dR = torch.autograd.grad(
-            outputs=v,
-            inputs=atomPos,
-            grad_outputs=torch.ones_like(v),
-            create_graph=True
-        )[0]
-        print(f"dv_dR {dv_dR.shape}\n{dv_dR}")
-        nbv = self.basis.shape[0]
-        return dv_dR.view(nbv, nbv)
-    
     def _bessel1(self, x, x1):
         # sin(x)/(x^2) - cos(x)/x = sin(x) * x1^2 - cos(x) * x1
         return np.sin(x) * x1**2 - np.cos(x) * x1
@@ -2845,6 +3067,91 @@ def sweep_stale_mat_cache(cache_dir):
         print(f"sweep_stale_mat_cache: removed {removed} orphaned SO/NL disk-cache file(s) from ./{cache_dir}/.")
 
 
+def _shm_free_bytes(path="/dev/shm"):
+    """Free bytes on the tmpfs that backs POSIX shared memory. tmpfs has a hard
+    nominal size cap (usually ~50% of RAM); writing past it page-faults with
+    SIGBUS, not ENOSPC on the create()."""
+    try:
+        st = os.statvfs(path)
+        return st.f_bavail * st.f_frsize
+    except OSError:
+        return None
+
+
+def _mem_available_bytes():
+    """Physical RAM the kernel thinks is allocatable right now (MemAvailable).
+    tmpfs pages are RAM-backed, so a shared-memory cache that fits the tmpfs
+    nominal cap can still SIGBUS if the node is actually out of free RAM."""
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024  # kB -> bytes
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def preflight_shm_capacity(nMatGroups, nbv, nkpt, spinor, need_SO, need_NL,
+                           itemsize, shm_path="/dev/shm", headroom=0.95):
+    """Fail LOUD and EARLY when the SO/NL shared-memory caches won't fit.
+
+    The caches are built by zero-filling mmap'd POSIX shared-memory segments
+    (ham.initAndCacheHams -> _alloc_shm). If the total exceeds the /dev/shm
+    tmpfs size cap, or exceeds free physical RAM, the page-fault during the
+    zero-fill is delivered as SIGBUS ("Bus error"), which CANNOT be caught as a
+    Python exception -- the process just dies with no traceback. This preflight
+    turns that silent crash into an actionable RuntimeError BEFORE any segment
+    is allocated. Only meaningful for the shared-memory path (not low_mem /
+    disk_cache, which streams one k-point at a time to disk).
+
+    Returns the total byte footprint (for logging); raises RuntimeError if it
+    will not fit within `headroom` of the smaller of (tmpfs free, RAM avail).
+    """
+    ndim_SO = 2 * nbv
+    ndim_NL = 2 * nbv if spinor else nbv
+    so_bytes = nMatGroups * ndim_SO * ndim_SO * itemsize if need_SO else 0
+    nl_bytes = nMatGroups * 2 * ndim_NL * ndim_NL * itemsize if need_NL else 0
+    total = nkpt * (so_bytes + nl_bytes)
+
+    GiB = 1024 ** 3
+    shm_free = _shm_free_bytes(shm_path)
+    ram_avail = _mem_available_bytes()
+    # The binding limit is whichever is smaller (and known).
+    limits = [v for v in (shm_free, ram_avail) if v is not None]
+    budget = min(limits) if limits else None
+
+    def _g(x):
+        return "unknown" if x is None else f"{x / GiB:.1f} GiB"
+
+    print(f"[shm preflight] SO/NL cache footprint = {_g(total)} "
+          f"(SO {_g(nkpt * so_bytes)} + NL {_g(nkpt * nl_bytes)}) "
+          f"over {nkpt} k-points, nMatGroups={nMatGroups}, nbv={nbv}; "
+          f"/dev/shm free = {_g(shm_free)}, RAM available = {_g(ram_avail)}",
+          flush=True)
+
+    if budget is not None and total > headroom * budget:
+        bottleneck = "/dev/shm tmpfs" if (shm_free is not None and shm_free <= (ram_avail if ram_avail is not None else float("inf"))) else "physical RAM"
+        raise RuntimeError(
+            "SO/NL shared-memory cache will not fit -- aborting before the "
+            "allocation SIGBUSes (an uncatchable 'Bus error').\n"
+            f"  need   : {_g(total)}  (SO {_g(nkpt * so_bytes)} + NL {_g(nkpt * nl_bytes)})\n"
+            f"  budget : {_g(budget)}  (binding limit: {bottleneck}; "
+            f"/dev/shm free {_g(shm_free)}, RAM avail {_g(ram_avail)})\n"
+            f"  basis  : nbv={nbv}, nMatGroups={nMatGroups}, nkpt={nkpt}, spinor={spinor}\n"
+            "Remedies:\n"
+            "  * set  low_mem = 1  in NN_config.par  -> streams SO/NL to disk "
+            "(./mat_cache/) one k-point at a time instead of holding them in "
+            "shared memory (slower per-k read, but O(1) RAM).\n"
+            "  * reduce maxKE (shrinks nbv, the dominant quadratic factor), or\n"
+            "  * reduce the number of k-points, or\n"
+            "  * clear stale /dev/shm segments from crashed jobs "
+            "(ls /dev/shm | grep -E 'SOmats|NLmats'), or\n"
+            "  * run on a larger-memory node / request the whole node."
+        )
+    return total
+
+
 def initAndCacheHams(systemsList, NNConfig, PPparams, atomPPOrder, device, model=None, LSDmodels=None, spinModel=None):
     """
     Initialize the ham class for each BulkSystem. 
@@ -2982,6 +3289,14 @@ def initAndCacheHams(systemsList, NNConfig, PPparams, atomPPOrder, device, model
                 else:
                     for kidx in range(nkpt):
                         work(kidx)
+
+            # Preflight the shared-memory footprint: raise a clear RuntimeError
+            # now rather than SIGBUS ("Bus error") partway through zero-filling
+            # the mmap'd segments when SO+NL exceed /dev/shm (tmpfs cap) or free
+            # RAM. Skipped for the disk-backed (low_mem) path, which is O(1) RAM.
+            if not disk_cache:
+                preflight_shm_capacity(ham.nMatGroups, nbv, nkpt, ham.spinor,
+                                       need_SO, need_NL, itemsize)
 
             if need_SO:
                 so_shape = (ham.nMatGroups, 2 * nbv, 2 * nbv)

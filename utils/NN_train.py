@@ -628,7 +628,19 @@ def compute_global_system_losses(model, spinModel, ham, bulkSystem, cachedMats_i
       * extras carries the by-products used for file output:
         {'calcCouplings': dict|None, 'eff_masses': tensor|None}.
     """
-    device = next(model.parameters()).device if model is not None else bulkSystem.kpts.device
+    # Resolve the working device from the model, robust to a parameter-less
+    # local-potential model (e.g. a TabulatedLocalPP used for no-training band
+    # evaluation stores its table in buffers, not parameters). Fall back to the
+    # model's buffers, then to the system's k-points.
+    if model is not None:
+        _p = next(model.parameters(), None)
+        if _p is not None:
+            device = _p.device
+        else:
+            _b = next(model.buffers(), None)
+            device = _b.device if _b is not None else bulkSystem.kpts.device
+    else:
+        device = bulkSystem.kpts.device
     nkpt = bulkSystem.getNKpts()
 
     coupling_loss, calcCouplings_dict = _coupling_term(
@@ -1553,7 +1565,10 @@ def bandStruct_train_GPU(model, device, NNConfig, systems, hams, atomPPOrder, op
                 torch.save(spinOptimizer.state_dict(), f'{resultsFolder}epoch_{epoch+1}_spin_AdamState.pth')
             torch.cuda.empty_cache()
 
-            if LSDmodels:
+            # LSDval_dataset is None when the LSD nets were loaded without fitting
+            # to the diff files (init_LSD_num_epochs=0), so there's no diff-derived
+            # validation data to plot against -- skip the LSD potential plots then.
+            if LSDmodels and LSDval_dataset is not None:
                 for key in LSDmodels:
                     LSDmodels[key].cpu()
                     # Plot all LSD potentials

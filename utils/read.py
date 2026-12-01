@@ -36,6 +36,7 @@ def read_NNConfigFile(filename, resultsFolder):
     config['init_LSD_scheduler'] = 'cosine'     # 'cosine' (anneal lr->floor) | 'exponential'
     config['init_LSD_eta_min_frac'] = 1e-3      # cosine lr floor as fraction of init_LSD_optimizer_lr
     config['init_LSD_normalize'] = True         # standardize LSD net inputs (descriptors, q)
+    config['init_LSD_train_space'] = 'qspace'    # LSD pretraining target: 'qspace' (pot_q_*, Delta v(q)) | 'rspace' (pot_r_*, Delta v(r))
     config['descriptor_backend'] = 'mace'       # 'handcrafted' | 'mace' (MACE-MP-0 invariants)
     config['pool_initSO'] = 0
     config['pool_initNL'] = 0
@@ -47,6 +48,15 @@ def read_NNConfigFile(filename, resultsFolder):
     # init_threads = 0 to fall back to the process-pool path (pool_initSO/NL).
     config['init_threads'] = True
     config['force_retrain'] = 0
+    # Evaluate the band structure directly from an initialized local potential and
+    # STOP -- no band-structure fitting. The potential source is auto-detected in
+    # the inputs folder (see utils.eval_bands.build_eval_only_models): a tabulated
+    # q-space potential (init_qSpace_pot.par), a tabulated real-space potential
+    # (init_rSpace_pot.par, Fourier-transformed in-code), a saved NN
+    # (init_PPmodel.pth), or -- if none -- the analytic Zunger PPparams. Spin-
+    # polarized tables (V_up=V0+b, V_down=V0-b) are supported via the *_spin files
+    # when tot_magnetization != 0.
+    config['eval_bands_only'] = 0
     # Gradient-based training of the spin-orbit / non-local prefactors stored in
     # PPparams (indices 5=SOC, 6=NL1, 7=NL2). When 'nonlocal_grad' is on, these
     # scalars are made autograd leaves and optimized alongside the local NN.
@@ -69,6 +79,18 @@ def read_NNConfigFile(filename, resultsFolder):
     # to fall back to the legacy one-matrix-per-atom storage (e.g. for the
     # equivalence regression test, or hypothetical site-resolved prefactors).
     config['group_by_type'] = True
+    # Value-based SO/NL grouping. When on, atoms are grouped by their SO/NL
+    # prefactors (PPparams indices 5=SOC, 6=NL1, 7=NL2) rather than by type label,
+    # so atoms that carry DISTINCT labels (to learn different LOCAL potentials) but
+    # share the same non-local/spin-orbit potential (e.g. Br0..Brn) collapse into a
+    # single cached matrix. A group whose prefactors are all zero (e.g. Cs) is left
+    # as a zero matrix and never integrated. Incompatible with nonlocal_grad (which
+    # trains each label's prefactors independently). Off by default (preserves the
+    # legacy per-label grouping).
+    config['group_by_nonlocal'] = False
+    # Tolerance for matching prefactor triples (value grouping) and for the
+    # all-zero test (zero-matrix shortcut).
+    config['nonlocal_group_tol'] = 1e-8
 
     with open(filename, 'r') as file:
         for line in file:
@@ -79,11 +101,11 @@ def read_NNConfigFile(filename, resultsFolder):
                 key, value = stripped.split('=', 1) # split on first '=' only
                 key = key.strip()
                 value = value.strip()
-                if key in ['SHOWPLOTS', 'separateKptGrad', 'checkpoint', 'SObool', 'NLbool', 'cacheSO', 'memory_flag', 'runtime_flag', 'init_Zunger_printGrad', 'init_LSD_force_retrain', 'printGrad', 'mc_bool', 'smooth_reorder', 'eigvec_reorder', 'local_env_corr', 'init_LSD_parallel_atoms', 'init_LSD_normalize', 'nonlocal_grad', 'low_mem', 'group_by_type', 'init_threads', 'partial_eig', 'irrep_loss', 'irrep_diagnostic']:
+                if key in ['SHOWPLOTS', 'separateKptGrad', 'checkpoint', 'SObool', 'NLbool', 'cacheSO', 'memory_flag', 'runtime_flag', 'init_Zunger_printGrad', 'init_LSD_force_retrain', 'printGrad', 'mc_bool', 'smooth_reorder', 'eigvec_reorder', 'local_env_corr', 'init_LSD_parallel_atoms', 'init_LSD_normalize', 'nonlocal_grad', 'low_mem', 'group_by_type', 'group_by_nonlocal', 'init_threads', 'partial_eig', 'irrep_loss', 'irrep_diagnostic', 'eval_bands_only']:
                     config[key] = bool(int(value))
-                elif key in ['nSystem', 'num_cores', 'num_threads', 'pool_initSO', 'pool_initNL', 'init_Zunger_num_epochs', 'init_Zunger_plotEvery', 'init_LSD_num_epochs', 'init_LSD_plot_every', 'init_LSD_scheduler_step', 'max_num_epochs', 'plotEvery', 'schedulerStep', 'patience', 'perturbEvery', 'mc_iter', 'pre_adjust_moves', 'mc_perturb_mode', 'nQGrid', 'nRGrid', 'penalize_mag_nr']:
+                elif key in ['nSystem', 'num_cores', 'num_threads', 'pool_initSO', 'pool_initNL', 'init_Zunger_num_epochs', 'init_Zunger_plotEvery', 'init_LSD_num_epochs', 'init_LSD_plot_every', 'init_LSD_scheduler_step', 'max_num_epochs', 'plotEvery', 'schedulerStep', 'patience', 'perturbEvery', 'mc_iter', 'pre_adjust_moves', 'mc_perturb_mode', 'nQGrid', 'nRGrid', 'penalize_mag_nr', 'LSDmodel_n_freq']:
                     config[key] = int(value)
-                elif key in ['PPmodel_decay_rate', 'PPmodel_decay_center', 'PPmodel_gaussian_std', 'LSDmodel_decay_rate', 'LSDmodel_decay_center', 'LSDmodel_gaussian_std', 'LSDmodel_osc_alpha', 'init_Zunger_optimizer_lr', 'init_LSD_optimizer_lr', 'optimizer_lr', 'LSD_optimizer_lr', 'init_Zunger_scheduler_gamma', 'init_LSD_scheduler_gamma', 'scheduler_gamma', 'LSD_scheduler_gamma', 'sgd_momentum', 'adam_beta1', 'adam_beta2', 'mc_percentage', 'mc_beta', 'pre_adjust_stepSize', 'pre_adjust_LSD_step_size', 'penalize_starting', 'penalize_lambda', 'penalize_mag_threshold', 'penalize_mag_lambda', 'penalize_mag_rmax', 'Rmax', 'qmax', 'init_LSD_eta_min_frac', 'tot_magnetization', 'nonlocal_grad_lr', 'nonlocal_grad_scheduler_gamma', 'irrep_lambda', 'irrep_degen_tol']:
+                elif key in ['PPmodel_decay_rate', 'PPmodel_decay_center', 'PPmodel_gaussian_std', 'LSDmodel_decay_rate', 'LSDmodel_decay_center', 'LSDmodel_gaussian_std', 'LSDmodel_osc_alpha', 'LSDmodel_f_min', 'LSDmodel_f_max', 'init_Zunger_optimizer_lr', 'init_LSD_optimizer_lr', 'optimizer_lr', 'LSD_optimizer_lr', 'init_Zunger_scheduler_gamma', 'init_LSD_scheduler_gamma', 'scheduler_gamma', 'LSD_scheduler_gamma', 'sgd_momentum', 'adam_beta1', 'adam_beta2', 'mc_percentage', 'mc_beta', 'pre_adjust_stepSize', 'pre_adjust_LSD_step_size', 'penalize_starting', 'penalize_lambda', 'penalize_mag_threshold', 'penalize_mag_lambda', 'penalize_mag_rmax', 'Rmax', 'qmax', 'init_LSD_eta_min_frac', 'tot_magnetization', 'nonlocal_grad_lr', 'nonlocal_grad_scheduler_gamma', 'nonlocal_group_tol', 'irrep_lambda', 'irrep_degen_tol']:
                     config[key] = float(value)
                 elif key in ['hiddenLayers', 'LSD_hiddenLayers', 'LSD_N_hiddenLayers', 'nonlocal_grad_indices']:
                     config[key] = [int(x) for x in value.split()]
@@ -705,7 +727,11 @@ class BulkSystem:
                 atom_indices.setdefault(str(t), []).append(i)
             self.atom_indices = {k: torch.tensor(v, dtype=torch.long)
                                  for k, v in atom_indices.items()}
-            self.dN_dR = None   # not provided for MACE; band-structure stage unsupported
+            # No analytic position-gradient is exposed for the frozen MACE-MP-0
+            # invariants. dN_dR is left unset here (init_LSD pretraining doesn't
+            # need it) and is built lazily, by finite differences, the first time
+            # the e-ph coupling stage asks for it (compute_descriptor_gradients).
+            self.dN_dR = None
             return descriptors, self.atom_indices
 
         atomPos   = self.atomPos   # already a torch tensor with requires_grad=True
@@ -785,7 +811,68 @@ class BulkSystem:
             # print(f"{k} dN_dR: {dN_dR_k.shape}\n{dN_dR_k}")
             self.dN_dR[k] = dN_dR_k
         return descriptors, atom_indices
-    
+
+    def compute_descriptor_gradients(self, backend='mace', delta=1e-2, model='medium'):
+        """Fill self.dN_dR, the per-atom descriptor Jacobian used by the e-ph
+        coupling chain-rule term in ham.buildCouplingMats().
+
+        Layout matches the handcrafted path built inside compute_descriptors():
+            self.dN_dR[species]  shape (N_species, n_descr, N_atoms, 3)
+            self.dN_dR[species][l, a, mu, gamma] = d N^{species}_{l,a} / d R_{mu,gamma}
+        where l is the local index within `species` (same order as
+        env_descriptors[species] / atom_indices[species]), a indexes the
+        descriptor components, and (mu, gamma) is the displaced atom / direction.
+
+        backend='handcrafted': the analytic autograd Jacobian is produced by
+        compute_descriptors(); it is (re)built here if missing.
+
+        backend='mace': the frozen MACE-MP-0 invariants expose no analytic
+        position gradient, so the Jacobian is built by CENTRAL finite differences
+        (delta in Bohr). This is cheap for the small bulk fit cells the couplings
+        are evaluated on (2*N_atoms*3 MACE evaluations) and is exact to O(delta^2).
+        MACE handles periodic images internally, so displacing an atom and
+        recomputing gives the correct periodic derivative. Validate against
+        calcCouplings_diag_fd(recompute_descriptors=True).
+        """
+        if str(backend).lower() != 'mace':
+            if getattr(self, 'dN_dR', None) is None:
+                self.compute_descriptors(backend='handcrafted')
+            return self.dN_dR
+
+        from .mace_descriptors import compute_mace_descriptors, bulk_to_ase
+        if getattr(self, 'env_descriptors', None) is None or getattr(self, 'atom_indices', None) is None:
+            self.compute_descriptors(backend='mace')
+
+        nAtoms   = self.atomPos.shape[0]
+        orig_pos = self.atomPos                       # restore this exact object at the end
+        base_pos = orig_pos.detach().clone()
+
+        def full_desc(pos):
+            # descriptors for ALL atoms at geometry `pos` (Bohr); bulk_to_ase reads
+            # self.atomPos and converts Bohr -> Angstrom for MACE.
+            self.atomPos = pos
+            return np.asarray(compute_mace_descriptors(bulk_to_ase(self), model=model),
+                              dtype=np.float64)                          # (N_atoms, D)
+
+        try:
+            D = full_desc(base_pos).shape[1]
+            # dN_full[nu, a, mu, gamma] = d N_{nu,a} / d R_{mu,gamma}, central FD
+            dN_full = np.zeros((nAtoms, D, nAtoms, 3), dtype=np.float64)
+            for mu in range(nAtoms):
+                for gamma in range(3):
+                    pp = base_pos.clone(); pp[mu, gamma] += delta
+                    pm = base_pos.clone(); pm[mu, gamma] -= delta
+                    dN_full[:, :, mu, gamma] = (full_desc(pp) - full_desc(pm)) / (2.0 * delta)
+        finally:
+            self.atomPos = orig_pos
+
+        # slice into the per-species layout (local index -> global atom)
+        self.dN_dR = {}
+        for el, idxs in self.atom_indices.items():
+            gidx = idxs.detach().cpu().numpy()
+            self.dN_dR[el] = torch.tensor(dN_full[gidx], dtype=base_pos.dtype)  # (N_el, D, N_atoms, 3)
+        return self.dN_dR
+
     # def compute_descriptors(self):
     #     """
     #     Compute per-atom structural descriptors for all atoms.
@@ -1093,7 +1180,16 @@ def setNN_LSD(config, layers=None):
             LSDmodel = globals()[config['LSDmodel']](layers, decay_rate=config['LSDmodel_decay_rate'], decay_center=config['LSDmodel_decay_center'])
         elif config['LSDmodel'] in ['Net_relu_xavier_decayGaussian', 'Net_relu_xavier_decayGaussian_LSD', 'Net_relu_xavier_BN_decayGaussian', 'Net_relu_xavier_BN_dropout_decayGaussian', 'Net_relu_HeInit_decayGaussian', 'Net_sigmoid_xavier_decayGaussian', 'Net_celu_HeInit_decayGaussian', 'Net_celu_HeInit_decayGaussian_LSD', 'Net_celu_RandInit_decayGaussian']: 
             LSDmodel = globals()[config['LSDmodel']](layers, gaussian_std=config['LSDmodel_gaussian_std'])
-        elif config['LSDmodel'] in ['Net_celu_HeInit_scale_decayGaussian']: 
+        elif config['LSDmodel'] in ['Net_celu_HeInit_FourierQ_decayGaussian_LSD']:
+            # Fourier-feature q encoding (spectral-bias cure). n_freq/f_min/f_max
+            # are optional; defaults bracket the target's sharpness (features
+            # ~0.1-0.15 wide in q -> omega up to ~40 rad/unit-q).
+            LSDmodel = globals()[config['LSDmodel']](
+                layers, gaussian_std=config['LSDmodel_gaussian_std'],
+                n_freq=int(config.get('LSDmodel_n_freq', 24)),
+                f_min=float(config.get('LSDmodel_f_min', 0.3)),
+                f_max=float(config.get('LSDmodel_f_max', 40.0)))
+        elif config['LSDmodel'] in ['Net_celu_HeInit_scale_decayGaussian']:
             LSDmodel = globals()[config['LSDmodel']](layers, gaussian_std=config['LSDmodel_gaussian_std'], scale=torch.tensor(config['LSDmodel_scale']))
         elif config['LSDmodel'] in ['Net_osc_HeInit_decayGaussian_LSD']:
             LSDmodel = globals()[config['LSDmodel']](layers, gaussian_std=config['LSDmodel_gaussian_std'], alpha=config['LSDmodel_osc_alpha'])

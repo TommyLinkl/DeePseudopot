@@ -45,7 +45,8 @@ def _torch_dtype(name):
             }.get(str(name).lower(), torch.float32)
 
 class init_LSD_data(Dataset):
-    def __init__(self, N_alphas, q, v_ref, n_unique, n_q, train=True):
+    def __init__(self, N_alphas, q, v_ref, n_unique, n_q, train=True, train_space='qspace',
+                 qweight='shoulder'):
         """
         Custom dataset for neural network pseudopotential training.
 
@@ -65,18 +66,41 @@ class init_LSD_data(Dataset):
         # inputs: [G2, G4, q]  →  shape [n_unique * n_q_grid, 3]
         self.inputs = torch.cat((self.N_alphas, self.q), dim=1)
 
-        if train:
+        if train and str(train_space).lower() != 'rspace':
             rand_indices   = torch.randperm(self.inputs.shape[0])
             self.inputs    = self.inputs[rand_indices]
             self.vq_atoms  = self.vq_atoms[rand_indices]
-            # Up-weight the physically-important q in [3,8] shoulder: the high-q
-            # tail is forced ~0 by the Gaussian decay, so uniform MSE spends most
-            # of the loss budget on trivially-zero points. Read q from the
-            # (shuffled) inputs' last column so the weights stay aligned with the
-            # shuffled vq_atoms (self.q is NOT shuffled).
-            q_col  = self.inputs[:, -1:]
-            mask   = (q_col >= 3.0) & (q_col <= 8.0)
-            self.w = torch.where(mask, torch.tensor(4.0), torch.tensor(1.0))
+            # Loss weighting over q (self.q is NOT shuffled, so read q from the
+            # shuffled inputs' last column to stay aligned with shuffled vq_atoms).
+            q_col = self.inputs[:, -1:]
+            mode  = str(qweight).lower()
+            if mode == 'amplitude':
+                # Focus the loss where the SIGNAL is. For these Delta v(q) the
+                # structure is a few sharp peaks/dips in q<2 (65-99% of the L2
+                # energy); the [3,8] shoulder is small. Up-weight by target
+                # magnitude so the sharp small-q features drive the fit instead of
+                # being averaged out. w = 1 + k*|v|/max|v|.
+                k = 4.0
+                a = self.vq_atoms.abs()
+                self.w = 1.0 + k * a / torch.clamp(a.max(), min=1e-12)
+            elif mode == 'lowq':
+                # Simple band focus: up-weight q<2.5 (where the sharp signal lives).
+                self.w = torch.where(q_col <= 2.5, torch.tensor(4.0), torch.tensor(1.0))
+            else:
+                # 'shoulder' (default, legacy): up-weight q in [3,8]. Kept so
+                # existing qspace runs are unchanged.
+                mask   = (q_col >= 3.0) & (q_col <= 8.0)
+                self.w = torch.where(mask, torch.tensor(4.0), torch.tensor(1.0))
+        elif train:
+            # Real-space target Delta v(r): the signal is the large-amplitude
+            # short-range region near r=0 and the tail is what decays to ~0, so
+            # uniform MSE already concentrates the loss budget on the physics.
+            # The [3,8] q-shoulder up-weighting would misfire here (r in [3,8]
+            # Bohr is past the peak), so shuffle but keep unit weights.
+            rand_indices   = torch.randperm(self.inputs.shape[0])
+            self.inputs    = self.inputs[rand_indices]
+            self.vq_atoms  = self.vq_atoms[rand_indices]
+            self.w = torch.ones_like(self.vq_atoms)
         else:
             # val cost stays unweighted -> an honest, comparable MSE diagnostic.
             self.w = torch.ones_like(self.vq_atoms)
@@ -140,8 +164,10 @@ def _plot_lsd_results(model, atom, val_ds, training_cost, validation_cost,
     tgt = val_ds.vq_atoms.detach().to('cpu', torch.float64).view(-1, 1)
     n_q, n_unique = val_ds.n_q_grid, val_ds.n_unique
 
-    # cap environments per atom type (see _MAX_PLOT_ENVS) and write .pdf only
-    for n_u in range(min(n_unique, _MAX_PLOT_ENVS)):
+    # Final diagnostics: one plot per distinct chemical environment (with the MACE
+    # backend every atom is its own environment, so this is all n_unique of them).
+    # Unlike the per-epoch frames above, this runs once, so it is not capped.
+    for n_u in range(n_unique):
         sl = slice(n_u * n_q, (n_u + 1) * n_q)
         fig = plotLSD(atom, q[sl], q[sl], tgt[sl], pred[sl], "LSDcorr", "final",
                       ["-", ":"], True, NNConfig['SHOWPLOTS'])
@@ -320,14 +346,19 @@ def env_keep_mask(descriptors, backend, rtol=0.05):
     return unique_within_tolerance(descriptors, rtol=rtol)
 
 
-def load_ref_potentials(inputsFolder, atom, iSys, n_unique):
+def load_ref_potentials(inputsFolder, atom, iSys, n_unique, prefix="pot_q"):
     """
-    Load all pot_q_{atom}_diff_{iSys}_*.par files and return stacked q and v_ref tensors.
-    Files are matched by index to N_alphas[0], N_alphas[1], etc.
+    Load all {prefix}_{atom}_diff_{iSys}_*.par files and return stacked abscissa and
+    v_ref tensors. Files are matched by index to N_alphas[0], N_alphas[1], etc.
+
+    prefix selects the target representation: "pot_q" for the q-space diff Delta v(q)
+    (columns [q, v]) or "pot_r" for the real-space diff Delta v(r) (columns [r, v]).
+    The loader is representation-agnostic -- the abscissa is just the last input
+    feature -- so only the filename prefix changes.
     """
     q_list, v_list = [], []
     for i in range(n_unique):
-        fpath = f"{inputsFolder}pot_q_{atom}_diff_{iSys}_{i}.par"
+        fpath = f"{inputsFolder}{prefix}_{atom}_diff_{iSys}_{i}.par"
         if not os.path.exists(fpath):
             raise FileNotFoundError(
                 f"Expected {n_unique} reference files for atom '{atom}', system {iSys}, "
@@ -343,6 +374,45 @@ def load_ref_potentials(inputsFolder, atom, iSys, n_unique):
 def init_LSD_PP(inputsFolder, LSDmodels, systems, atomPPOrder, NNConfig, resultsFolder, force_retrain=False):
     LSD_PPFunc_train = {}
     LSD_PPFunc_val   = {}
+
+    # Target representation: 'qspace' reads pot_q_* (Delta v(q)); 'rspace' reads
+    # pot_r_* (Delta v(r), the smoother FT of the diff). The net just fits the last
+    # input feature vs v_ref, so only the file prefix and loss weighting differ.
+    train_space = str(NNConfig.get('init_LSD_train_space', 'qspace')).lower()
+    pot_prefix  = 'pot_r' if train_space == 'rspace' else 'pot_q'
+
+    # Eval / no-pretrain fast path: when init_LSD_num_epochs == 0 the LSD nets are
+    # never fit to the potential-difference files (pot_q/pot_r_<atom>_diff_*), so
+    # don't require them at all -- just load the trained checkpoints (their N_ref is
+    # baked in) and return. This is the path main.py uses to run/evaluate a trained
+    # EDPP without shipping the diff files. The normal (num_epochs>0) path below
+    # still builds LSD_PPFunc_{train,val} from the diff files as before.
+    if int(NNConfig.get('init_LSD_num_epochs', 0)) == 0:
+        missing = [atom for atom in atomPPOrder
+                   if not os.path.exists(inputsFolder + f"init_{atom}_LSDmodel.pth")]
+        if missing:
+            raise FileNotFoundError(
+                f"init_LSD_num_epochs=0 (no LSD pre-training) but LSD checkpoint(s) "
+                f"init_<atom>_LSDmodel.pth missing for {missing} in {inputsFolder}. "
+                f"Provide the trained nets, or set init_LSD_num_epochs>0 to fit them "
+                f"from the pot_*_diff files.")
+        for atom in atomPPOrder:
+            ckpt = inputsFolder + f"init_{atom}_LSDmodel.pth"
+            print(f"\n{'#' * 40}\nLoading trained LSD NN {atom} from {ckpt} "
+                  f"(init_LSD_num_epochs=0; not fitting to diff files).")
+            sd = torch.load(ckpt, map_location='cpu')
+            # N_ref is a buffer registered as None on a fresh model, so
+            # load_state_dict(strict=False) can't copy_ into it -- assign first.
+            if sd.get('N_ref', None) is not None:
+                LSDmodels[atom].N_ref = sd['N_ref'].detach().clone()
+            LSDmodels[atom].load_state_dict(sd, strict=False)
+            if getattr(LSDmodels[atom], 'N_ref', None) is None:
+                raise ValueError(
+                    f"{ckpt}: no N_ref buffer in checkpoint -- cannot reconstruct the "
+                    f"LSD reference subtraction. Re-save the model with N_ref, or set "
+                    f"init_LSD_num_epochs>0 to rebuild it from the diff files.")
+        print(f"\nAll {len(atomPPOrder)} LSD models loaded (eval/no-pretrain).")
+        return LSDmodels, None
 
     for atom in atomPPOrder:
         q_all       = []
@@ -361,7 +431,7 @@ def init_LSD_PP(inputsFolder, LSDmodels, systems, atomPPOrder, NNConfig, results
             n_unique    = N_alphas.shape[0]
 
             # Load one reference file per unique descriptor pair
-            q_list, v_list = load_ref_potentials(inputsFolder, atom, iSys, n_unique)
+            q_list, v_list = load_ref_potentials(inputsFolder, atom, iSys, n_unique, prefix=pot_prefix)
             n_q = q_list[0].shape[0]
 
             # Set reference values
@@ -397,12 +467,15 @@ def init_LSD_PP(inputsFolder, LSDmodels, systems, atomPPOrder, NNConfig, results
         v_ref_all    = torch.cat(v_ref_all,    dim=0)   # (total_samples,)
         N_alphas_all = torch.cat(N_alphas_all, dim=0)   # (total_samples, 2)
         
-        print(f"atom = {atom}, N_alphas_all unique rows:")
-        for row in torch.unique(N_alphas_all, dim=0):
-            print("    ".join(f"{i:.6f} " for i in row))
+        # Descriptor dump (256-wide per unique environment) -- far too noisy for
+        # the run log; uncomment to inspect the N_alpha rows.
+        # print(f"atom = {atom}, N_alphas_all unique rows:")
+        # for row in torch.unique(N_alphas_all, dim=0):
+        #     print("    ".join(f"{i:.6f} " for i in row))
 
-        LSD_PPFunc_train[atom] = init_LSD_data(N_alphas_all, q_all, v_ref_all, n_unique_tot, n_q, train=True)
-        LSD_PPFunc_val[atom]   = init_LSD_data(N_alphas_all, q_all, v_ref_all, n_unique_tot, n_q, train=False)
+        qweight = str(NNConfig.get('init_LSD_qweight', 'shoulder'))
+        LSD_PPFunc_train[atom] = init_LSD_data(N_alphas_all, q_all, v_ref_all, n_unique_tot, n_q, train=True, train_space=train_space, qweight=qweight)
+        LSD_PPFunc_val[atom]   = init_LSD_data(N_alphas_all, q_all, v_ref_all, n_unique_tot, n_q, train=False, train_space=train_space)
         
     n_atoms_found = 0
     atoms_to_train = [atom for atom in atomPPOrder]
