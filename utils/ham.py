@@ -1,4 +1,5 @@
 import sys, os
+import uuid
 import torch
 import numpy as np
 from scipy.special import erf
@@ -9,11 +10,15 @@ import gc
 from torch.utils.checkpoint import checkpoint
 import multiprocessing as mp
 from multiprocessing import Process, Queue, Pool, shared_memory
+from concurrent.futures import ThreadPoolExecutor
 import gc
 
 from .constants import *
 from .pp_func import pot_func, pot_funcLR, long_range_correction, qSpacePot_ft
 from .read import init_critical_NNconfig, setNN
+from .profiling import PROF
+from .threads import available_cpus, init_thread_count, pool_worker_init
+from .partial_eig import partial_eigvalsh
 from utils.local_structure_correction import calcLocalSymmDescriptor
 
 torch.set_default_dtype(torch.float64)
@@ -25,14 +30,16 @@ class Hamiltonian:
         PPparams,
         atomPPorder,
         device, 
-        NNConfig = None, 
-        iSystem = 0, 
+        NNConfig = None,
+        iSystem = 0,
         SObool = False,
+        NLbool = None,
         cacheSO = True,
         NN_locbool = False,
         model = None,
         coupling = False,
-        LSDmodels = None
+        LSDmodels = None,
+        spinModel = None
     ):
         """
         The Hamiltonian is initialized by passing it an initialized and
@@ -47,8 +54,18 @@ class Hamiltonian:
         "iSystem" is the global (static) index of the system that gives this 
         hamiltonian instance. 
         "coupling" should be True if you want to also fit e-ph coupling matrix
-        elements. 
-        The other kwargs are specified for using a NN, currently only for 
+        elements.
+        "SObool" enables the spin-orbit potential. "NLbool" independently enables
+        the non-local (l=1 projector) potential; the non-local potential is
+        block-diagonal in spin (and identical in both spin blocks), so it can be
+        evaluated with or without the spin-orbit term and does NOT by itself
+        require a spinor (2*nbv) Hamiltonian. The spinor representation is turned
+        on only by spin-orbit coupling (SObool) or finite total magnetization
+        (tot_magnetization != 0); an NL-only Hamiltonian is built on the smaller
+        nbv x nbv block. If "NLbool" is left as None it defaults to "SObool",
+        which reproduces the legacy behavior in which the non-local potential was
+        only ever built when spin-orbit coupling was enabled.
+        The other kwargs are specified for using a NN, currently only for
         the local potential.
         """
 
@@ -65,11 +82,51 @@ class Hamiltonian:
             self.NNConfig = NNConfig
         self.iSystem = iSystem
         self.SObool = SObool
+        # Non-local potential switch, decoupled from spin-orbit. Defaults to
+        # SObool when not given, preserving the legacy behavior where the
+        # non-local potential rode along with the spin-orbit potential.
+        self.NLbool = SObool if NLbool is None else NLbool
         self.cacheSO = cacheSO
         self.NN_locbool = NN_locbool
         self.model = model
         self.coupling = coupling   # fit the e-ph couplings? boolean
         self.fit_eff_masses = system.fit_eff_masses
+
+        # Spin-polarized (spin-unrestricted) local potential. When
+        # tot_magnetization != 0, the up and down spin channels feel different
+        # learned local potentials: V_up = V0 + b, V_down = V0 - b, where V0 is
+        # self.model and b is self.spinModel (a learned spin/exchange field).
+        # `spinor` is the unified flag that controls the 2*nbv matrix sizing: it is
+        # True whenever the two spin sectors must explicitly coexist in a single
+        # Hamiltonian, i.e. whenever spin-orbit coupling (SObool) mixes the sectors,
+        # or spin polarization (magBool) gives them different local potentials. It
+        # is NOT turned on by the non-local potential: the NL potential is block-
+        # diagonal in spin AND identical in both spin blocks, so an NL-only
+        # Hamiltonian is built on the smaller nbv x nbv block, which already holds
+        # every distinct spatial band exactly once. Its eigenvalues are returned
+        # directly (no artificial spin-degeneracy doubling), so the spectrum matches
+        # reference band structures that list each band once. Building NL without
+        # spinors halves the matrix dimension (and ~4x the eigensolve cost) relative
+        # to the redundant 2*nbv block-diagonal form.
+        # SOC-specific physics stays gated on self.SObool; non-local physics is
+        # gated on self.NLbool. The matrices that NL contributes to are sized to
+        # match the Hamiltonian: 2*nbv when self.spinor, nbv otherwise.
+        self.tot_magnetization = self.NNConfig.get('tot_magnetization', 0.0)
+        self.magBool = (self.tot_magnetization != 0)
+        self.spinor = self.SObool or self.magBool
+        self.spinModel = spinModel
+        if self.tot_magnetization == 0:
+            # Spin polarization is OFF. The spectrum is NOT spin-doubled: each
+            # distinct spatial band is returned ONCE ([e0,e1,e2,...]), so idxVB/idxCB
+            # and the reference band structure must index the un-doubled spectrum.
+            # With tot_magnetization != 0 the spectrum is spin-resolved and doubled
+            # ([up0,dn0,up1,dn1,...]); mixing the two conventions shifts every band
+            # index and "messes up" the band energies. Set tot_magnetization != 0
+            # (e.g. 1) to run spin-polarized.
+            print(f"WARNING (iSystem={iSystem}): tot_magnetization = 0 -> spin "
+                  "polarization OFF. Bands are NOT spin-doubled; idxVB/idxCB and the "
+                  "reference bands must index the un-doubled spectrum. Set "
+                  "tot_magnetization != 0 to enable the spin-polarized (doubled) spectrum.")
 
         self.LRgamma = 0.2   # erf attenuation parameter for long-range 
                              # component of potential. This is a good value
@@ -82,30 +139,134 @@ class Hamiltonian:
         self.NLmats = None
         self.SOmats_def = {}
         self.NLmats_def = {}
-        if SObool and cacheSO:
-            print("Caching SO mats.", flush=True)
-            sys.stdout.flush()
-            self.SOmats = self.initSOmat_fast()
-            self.SOmats_def = {}
-            # check if nonlocal potentials are included, if so, cache them
-            self.checknl = False
-            for atom in self.atomPPorder:
-                if abs(self.PPparams[atom][6]) > 1e-8:
-                    self.checknl = True
-                    break
-                elif abs(self.PPparams[atom][7]) > 1e-8:
-                    self.checknl = True
-                    break
-            if self.checknl:
-                print("Caching NL mats.", flush=True)
-                sys.stdout.flush()
-                self.NLmats = self.initNLmat_fast()
-                self.NLmats_def = {}
-       
-        elif (SObool) and (not cacheSO) and (NNConfig['num_cores']==0):
-            print("WARNING: Calculation requires SObool, but we are not cache-ing the SOmats and NLmats. Without multiprocessing parallelization. This is not recommended. ")
 
-        
+        # Per-job tag embedded in the POSIX shared-memory segment names so that
+        # segments leaked by a crashed job never collide with this job's (the
+        # /dev/shm namespace is global per user). Populated by initAndCacheHams
+        # with f"{os.getpid()}_{uuid.uuid4().hex}"; the worker-side reattach code
+        # in calcEigValsAtK reconstructs the exact same names from this tag.
+        self.shm_tag = None
+
+        # The SO/NL matrices are cached grouped by atom TYPE (default) rather than
+        # per atom. Atoms of the same type share the same PPparams prefactor, so
+        # summing their (constant) projector matrices into one slot per type is
+        # exactly equivalent to summing them in buildSOmat/buildNLmat (associativity
+        # of the Hamiltonian sum), but stores nTypes matrices instead of nAtoms. For
+        # supercells with many same-type atoms (e.g. graphene) this is a large RAM
+        # saving in the SO/NL cache + shared memory. The per-atom loops that fill
+        # these matrices still use each atom's true position (the structure factor
+        # in init{SO,NL}mat_fast_oneKpt), so position dependence is fully preserved;
+        # only the storage is collapsed by type.
+        #
+        # NOTE: this exactness relies on every atom in a group carrying IDENTICAL
+        # PPparams prefactors (indices 5=SOC, 6=NL1, 7=NL2). If site-resolved
+        # prefactors are ever needed, set 'group_by_type'=False to fall back to the
+        # legacy one-group-per-atom storage (this is also how test_low_mem verifies
+        # the grouped result is bit-for-bit identical to the per-atom result).
+        #
+        # "matGroupTypes[g]" is the atom type whose prefactor multiplies group g's
+        # matrix; "atomToGroup[alpha]" maps an atom to the matrix slot it fills.
+        #
+        # group_by_nonlocal (value-based grouping) is a strict refinement of
+        # group_by_type: it collapses atoms that carry DIFFERENT type labels but
+        # IDENTICAL SO/NL prefactors (indices 5,6,7) into one matrix slot. This is
+        # exactly the use case of a supercell whose atoms learn distinct LOCAL
+        # potentials (hence distinct labels Br0, Br1, ...) yet share one non-local
+        # / spin-orbit potential per element: Br0..Brn -> one group, Pb0..Pbn ->
+        # one group, etc. The exactness condition (identical prefactors within a
+        # group) is enforced by construction because the group KEY *is* the
+        # (5,6,7) triple. Grouping uses the full triple, so two atoms that share
+        # NL but differ in SOC (or vice versa) are kept separate -- conservative
+        # and always exact. See _nonlocal_group_key / _nonlocal_prefactors.
+        self.group_by_type = bool(self.NNConfig.get('group_by_type', True))
+        self.group_by_nonlocal = bool(self.NNConfig.get('group_by_nonlocal', False))
+        # Tolerance for deciding two prefactor triples are "the same" (grouping)
+        # and for deciding a triple is all-zero (the zero-matrix shortcut below).
+        self.nl_group_tol = float(self.NNConfig.get('nonlocal_group_tol', 1e-8))
+        atomTypesList = list(self.system.atomTypes)
+
+        # Gradient training of the SO/NL prefactors (nonlocal_grad) makes each
+        # label's PPparams an independently-optimized autograd leaf. Value-based
+        # grouping across distinct labels would then be based on a snapshot that
+        # the optimizer can pull apart (e.g. Br0 and Br1 drifting to different SOC
+        # values), silently breaking the group's exactness. Refuse the unsound
+        # combination rather than produce wrong matrices; type-grouping (one group
+        # per label) is the correct mode when the prefactors are being trained.
+        if self.group_by_nonlocal and self.NNConfig.get('nonlocal_grad', False):
+            raise ValueError(
+                "group_by_nonlocal and nonlocal_grad cannot both be enabled: value-"
+                "based SO/NL grouping merges distinct atom labels that share their "
+                "non-local/spin-orbit prefactors, but nonlocal_grad optimizes each "
+                "label's prefactors independently and would pull the merged atoms "
+                "apart. Disable one of them.")
+
+        if self.group_by_nonlocal:
+            self.matGroupTypes = []                                   # representative label per group
+            self.atomToGroup = []
+            _key_to_group = {}
+            for t in atomTypesList:
+                key = self._nonlocal_group_key(t)
+                if key not in _key_to_group:
+                    _key_to_group[key] = len(self.matGroupTypes)
+                    self.matGroupTypes.append(t)
+                self.atomToGroup.append(_key_to_group[key])
+        elif self.group_by_type:
+            self.matGroupTypes = list(dict.fromkeys(atomTypesList))  # distinct types, first-appearance order
+            self.atomToGroup = [self.matGroupTypes.index(t) for t in atomTypesList]
+        else:
+            self.matGroupTypes = atomTypesList                       # one group per atom (legacy)
+            self.atomToGroup = list(range(len(atomTypesList)))
+        self.nMatGroups = len(self.matGroupTypes)
+
+        # Zero-matrix shortcut: a group whose SO/NL prefactors (indices 5,6,7) are
+        # all zero contributes an identically-zero matrix to the Hamiltonian. Flag
+        # such groups so (a) the expensive per-atom integral fill is skipped in
+        # init{SO,NL}mat_fast_oneKpt (the pre-allocated np.zeros slot is left
+        # untouched) and (b) they are skipped in the buildSOmat/buildNLmat inner
+        # loop. This is only sound when the prefactors are fixed constants: with
+        # nonlocal_grad on, a currently-zero prefactor may train away from zero, so
+        # the shortcut is disabled (the matrices must be built for real).
+        nl_trainable = bool(self.NNConfig.get('nonlocal_grad', False))
+        self.zeroMatGroup = [
+            (not nl_trainable) and self._is_zero_nonlocal(t)
+            for t in self.matGroupTypes
+        ]
+
+        if self.group_by_nonlocal and (self.SObool or self.NLbool):
+            nZero = sum(self.zeroMatGroup)
+            print(f"[SO/NL grouping] group_by_nonlocal ON (iSystem={self.iSystem}): "
+                  f"{len(atomTypesList)} atom labels -> {self.nMatGroups} matrix "
+                  f"groups ({nZero} zero, built as zero tensors). "
+                  f"Representatives: {[str(t) for t in self.matGroupTypes]}.",
+                  flush=True)
+
+        # Disk-backed cache (low_mem): when on, the per-k-point SO/NL matrices are
+        # written to .npy files under './<mat_cache_dir>/' (labeled by the per-job
+        # shm tag) and loaded one k-point at a time on demand, instead of being held
+        # resident in POSIX shared memory for the whole run. Peak cache RAM drops
+        # from the full k-point stack to a single k-point's matrices per worker, at
+        # the cost of a disk read per k-point. The flag is named 'low_mem' for
+        # backward compatibility; it now toggles this disk spill (type-grouping
+        # above is unconditional).
+        self.disk_cache = bool(self.NNConfig.get('low_mem', False))
+        # Evaluate the fallback LAZILY: a plain dict default would eagerly index
+        # self.NNConfig["resultsFolder"] and KeyError when it is absent (e.g. a
+        # Hamiltonian built with the minimal default NNConfig and no results dir).
+        self.mat_cache_dir = self.NNConfig.get('mat_cache_dir') or f'{self.NNConfig.get("resultsFolder", "")}mat_cache'
+
+        # Partial eigensolver: only the lowest ~nBands eigenvalues of the
+        # (2*nbv)-dim Hamiltonian are needed for the band-structure loss. When
+        # enabled, the eigenvalue-only diag path uses a direct LAPACK subset
+        # driver (utils.partial_eig.partial_eigvalsh) with a degeneracy-safe
+        # custom autograd backward, instead of the full torch.linalg.eigvalsh.
+        # Big win when nBands << 2*nbv. The coupling path (which needs
+        # eigenVECTORS) ignores this flag and keeps using torch.linalg.eigh.
+        self.partial_eig = bool(self.NNConfig.get('partial_eig', False))
+        self.partial_eig_driver = self.NNConfig.get('partial_eig_driver', 'evr')
+
+        # Detect whether any atom actually carries non-local potential
+        # coefficients (PPparams indices 6 and 7). This guards the (otherwise
+        # wasteful) construction of NL matrices that would be identically zero.
         self.checknl = False
         for atom in self.atomPPorder:
             if abs(self.PPparams[atom][6]) > 1e-8:
@@ -114,7 +275,28 @@ class Hamiltonian:
             elif abs(self.PPparams[atom][7]) > 1e-8:
                 self.checknl = True
                 break
-        
+
+        # The SO and NL potentials are cached independently: the SO matrices are
+        # built whenever SObool is on, and the NL matrices whenever NLbool is on
+        # (and there are actually non-local coefficients to include). This lets
+        # the non-local potential be evaluated with or without spin-orbit.
+        if SObool and cacheSO:
+            print("Caching SO mats.", flush=True)
+            sys.stdout.flush()
+            self.SOmats = self.initSOmat_fast()
+            self.SOmats_def = {}
+        elif SObool and (not cacheSO) and (NNConfig['num_cores']==0):
+            print("WARNING: Calculation requires SObool, but we are not cache-ing the SOmats. Without multiprocessing parallelization. This is not recommended. ")
+
+        if self.NLbool and self.checknl and cacheSO:
+            print("Caching NL mats.", flush=True)
+            sys.stdout.flush()
+            self.NLmats = self.initNLmat_fast()
+            self.NLmats_def = {}
+        elif self.NLbool and self.checknl and (not cacheSO) and (NNConfig['num_cores']==0):
+            print("WARNING: Calculation requires NLbool, but we are not cache-ing the NLmats. Without multiprocessing parallelization. This is not recommended. ")
+
+
         if self.coupling or self.fit_eff_masses:
             if not isinstance(self.system.idxVB, int):
                 raise ValueError("need to specify vb, cb indices for coupling")
@@ -146,10 +328,12 @@ class Hamiltonian:
                 self.idx_vb = self.system.idxVB
                 self.idx_cb = self.system.idxCB
                 self.idx_gap = self.system.idxGap
-                if not SObool:
-                    print("NOTE: SOC is off. idxVB and idxCB are zero-indexed band indices without 2x interleaving for spin. Please double check to ensure your inputs of idxVB and idxCB correspond to your intended bands. ")
+                if not self.spinor:
+                    print("NOTE: spinor sector is off (no SOC, no magnetization; the non-local potential does NOT require spinors). idxVB and idxCB are zero-indexed band indices into the distinct (un-doubled) spectrum, without any 2x interleaving for spin. Please double check to ensure your inputs of idxVB and idxCB correspond to your intended bands. ")
 
-            if SObool:
+            # The coupling SO and NL derivative matrices are needed whenever
+            # spin-orbit OR the non-local potential contributes to the coupling.
+            if self.SObool or (self.NLbool and self.checknl):
                 self.SOmats_couple, self.NLmats_couple = self.initCouplingMats()
 
         if self.NNConfig['local_env_corr']:
@@ -164,6 +348,29 @@ class Hamiltonian:
             model.to(device)
         
 
+    def _nonlocal_prefactors(self, atomType):
+        """The (SOC, NL1, NL2) prefactors (PPparams indices 5,6,7) that scale an
+        atom's cached SO/NL matrices. Returned as plain python floats; detaches a
+        snapshot when the params are autograd leaves. Two atoms may share a matrix
+        group iff these three values match (see _nonlocal_group_key)."""
+        p = self.PPparams[atomType]
+        return (float(p[5]), float(p[6]), float(p[7]))
+
+    def _nonlocal_group_key(self, atomType):
+        """Grouping key for value-based SO/NL grouping: the (5,6,7) prefactor
+        triple quantized to self.nl_group_tol so atoms whose params agree to
+        within tolerance land in the same group. Same-element atoms written from
+        the same init_*Params.par values compare exactly; the tolerance only
+        guards against float round-trip noise."""
+        tol = self.nl_group_tol
+        return tuple(round(v / tol) for v in self._nonlocal_prefactors(atomType))
+
+    def _is_zero_nonlocal(self, atomType):
+        """True when an atom's SO/NL prefactors (indices 5,6,7) are all zero to
+        within self.nl_group_tol, i.e. it contributes no SO/NL matrix at all."""
+        tol = self.nl_group_tol
+        return all(abs(v) <= tol for v in self._nonlocal_prefactors(atomType))
+
     def _deformed_cache_key(self, kidx, scale):
         return (int(kidx), float(scale))
 
@@ -171,12 +378,17 @@ class Hamiltonian:
     def _get_deformed_cached_mats(self, kidx, scale):
         cache_key = self._deformed_cache_key(kidx, scale)
 
-        if cache_key not in self.SOmats_def:
-            self.SOmats_def[cache_key] = self.initSOmat_fast(defbool=True, idxGap=kidx)
+        # Build the deformed SO matrices only when spin-orbit is active, and the
+        # deformed NL matrices only when the non-local potential is active. This
+        # mirrors the independent SObool / NLbool gating of the undeformed path.
+        so_mats = None
+        if self.SObool:
+            if cache_key not in self.SOmats_def:
+                self.SOmats_def[cache_key] = self.initSOmat_fast(defbool=True, idxGap=kidx)
+            so_mats = self.SOmats_def[cache_key]
 
-        so_mats = self.SOmats_def[cache_key]
         nl_mats = None
-        if self.checknl:
+        if self.NLbool and self.checknl:
             if cache_key not in self.NLmats_def:
                 self.NLmats_def[cache_key] = self.initNLmat_fast(defbool=True, idxGap=kidx)
             nl_mats = self.NLmats_def[cache_key]
@@ -184,43 +396,84 @@ class Hamiltonian:
         return so_mats, nl_mats
 
 
-    def buildHtot(self, kidx, preComp_SOmats_kidx=None, preComp_NLmats_kidx=None, requires_grad=True):
+    def _init_parallel_mode(self, pool_flag, nkp):
         """
-        Build the total Hamiltonian for a given kpt, specified by its kidx. 
+        Decide how the SO/NL matrix initialization parallelizes over k-points.
+
+        Returns one of:
+          "serial"  - single-threaded loop (num_cores==0 or only one k-point).
+          "thread"  - OpenMP-style shared-memory threads (default when
+                      num_cores>0). The per-k-point integrals are heavy
+                      numpy/scipy that release the GIL, so threads parallelize
+                      with no per-worker copy of the Hamiltonian and no pickling.
+          "process" - legacy mp.Pool over k-points. Only used when the user
+                      explicitly disables init_threads AND sets the
+                      pool_initSO/pool_initNL flag. Higher memory (pickles the
+                      whole ham to each worker and copies results back).
+        """
+        num_cores = self.NNConfig.get("num_cores", 0)
+        if nkp <= 1:
+            return "serial"
+        # Thread mode is independent of num_cores: SO/NL init is a one-shot phase
+        # that owns the whole node before any k-point worker pool exists, so it
+        # threads over k-points (GIL-released numpy/scipy) even for a serial
+        # (num_cores==0) training run. See utils.threads.init_thread_count.
+        if self.NNConfig.get("init_threads", True):
+            return "thread"
+        if num_cores > 0 and pool_flag != 0:
+            return "process"
+        return "serial"
+
+
+    def buildHtot(self, kidx, preComp_SOmats_kidx=None, preComp_NLmats_kidx=None, requires_grad=True, precomp_Vloc=None):
+        """
+        Build the total Hamiltonian for a given kpt, specified by its kidx.
         preComp_SOmats_kidx and preComp_NLmats_kidx are the pre-computed
         SO and NL matrices (actual matrices) at the certain kidx
+
+        precomp_Vloc: the local-potential matrix built ONCE for this epoch and
+        reused across all k-points. Vloc is k-independent (it depends only on the
+        G-vector differences and atom positions, not on k), so when this is
+        supplied we just add it to the kinetic term instead of rebuilding it per
+        k. The SAME grad-carrying tensor is shared by every k, so a downstream
+        backward correctly accumulates the model gradient through the shared
+        subgraph (see calcBandStruct_withGrad / trainIter_separateKptGrad).
         """
         nbv = self.basis.shape[0]
-        if self.SObool:
-            Htot = torch.zeros([2*nbv, 2*nbv], dtype=torch.complex128)
-        else:
-            Htot = torch.zeros([nbv, nbv], dtype=torch.complex128)
-        
-        # kinetic energy
-        if self.SObool: top = 2*nbv
-        else: top = nbv
-        for i in range(top):
-            Htot[i,i] = HBAR**2 / (2*MASS) * torch.norm(self.basis[i%nbv] + self.system.kpts[kidx])**2
+        # kinetic energy (spin-diagonal: identical in both spin blocks).
+        # Vectorized over the basis to avoid a Python loop over (2*)nbv per kpt
+        # in the training inner loop.
+        with PROF.time("Htot_kinetic"):
+            if self.spinor:
+                Htot = torch.zeros([2*nbv, 2*nbv], dtype=torch.complex128)
+            else:
+                Htot = torch.zeros([nbv, nbv], dtype=torch.complex128)
+            kvec = self.basis + self.system.kpts[kidx]
+            kin = (HBAR**2 / (2*MASS)) * (kvec * kvec).sum(dim=1)   # real, length nbv
+            if self.spinor:
+                kin = kin.repeat(2)                                 # up block then dn block
+            diag_idx = torch.arange(kin.shape[0])
+            Htot[diag_idx, diag_idx] = kin.to(Htot.dtype)
 
         # local potential
-        start_time = time.time() if self.NNConfig['runtime_flag'] else None
-        Htot = self.buildVlocMat(addMat=Htot)
-        if not requires_grad: 
-            Htot = Htot.detach()
-        end_time = time.time() if self.NNConfig['runtime_flag'] else None
-        print(f"Building VlocMat, elapsed time: {(end_time - start_time):.2f} seconds", flush=True) if self.NNConfig['runtime_flag'] else None
-        
-        if self.SObool:
-            start_time = time.time() if self.NNConfig['runtime_flag'] else None
-            Htot = self.buildSOmat(kidx, preComp_SOmats_kidx, addMat=Htot)
-            end_time = time.time() if self.NNConfig['runtime_flag'] else None
-            print(f"Building SOmat, elapsed time: {(end_time - start_time):.2f} seconds", flush=True) if self.NNConfig['runtime_flag'] else None
+        with PROF.time("Htot_Vloc"):
+            if precomp_Vloc is not None:
+                # Reuse the epoch's k-independent Vloc; just add it onto kinetic.
+                Htot = Htot + precomp_Vloc
+            else:
+                Htot = self.buildVlocMat(addMat=Htot)
+            if not requires_grad:
+                Htot = Htot.detach()
 
-            if self.checknl: 
-                start_time = time.time() if self.NNConfig['runtime_flag'] else None
+        if self.SObool:
+            with PROF.time("Htot_SO"):
+                Htot = self.buildSOmat(kidx, preComp_SOmats_kidx, addMat=Htot)
+
+        # The non-local potential is added independently of spin-orbit, gated on
+        # NLbool (and the presence of non-local coefficients).
+        if self.NLbool and self.checknl:
+            with PROF.time("Htot_NL"):
                 Htot = self.buildNLmat(kidx, preComp_NLmats_kidx, addMat=Htot)
-                end_time = time.time() if self.NNConfig['runtime_flag'] else None
-                print(f"Building NLmat, elapsed time: {(end_time - start_time):.2f} seconds", flush=True) if self.NNConfig['runtime_flag'] else None
 
         if self.device.type == "cuda":
             # !!! is this sufficient to match previous performance?
@@ -246,8 +499,8 @@ class Hamiltonian:
         corresponding to the bandgap.
         """
         """
-        This function currently doesn't account for the shared_memory SOmats and NLmats. 
-        It might mess things up. 
+        This function currently doesn't account for the shared_memory SOmats and NLmats.
+        It might mess things up.
         """
         if verbosity >= 2:
             print("***************************")
@@ -263,53 +516,61 @@ class Hamiltonian:
         kidx = self.idx_gap
 
         self.defscale = self.system.scale * scale
-        # modify the relevent quantities, then modify them back after diagonalizing
-        self.basis *= (self.system.scale / self.defscale)
-        self.system.kpts *= (self.system.scale / self.defscale)
-        self.system.unitCellVectors *= (self.defscale / self.system.scale)
-        self.system.atomPos *= (self.defscale / self.system.scale)
+        # Deform the relevant quantities, then restore them. Use OUT-OF-PLACE
+        # reassignment (not in-place *=): self.system.atomPos is a leaf that
+        # requires grad, and an in-place op on such a leaf raises. Originals are
+        # stashed and restored in the finally block.
+        store_basis = self.basis
+        store_kpts = self.system.kpts
+        store_cell = self.system.unitCellVectors
+        store_atomPos = self.system.atomPos
+        need_def_mats = self.SObool or (self.NLbool and self.checknl)
+        store_SOmats, store_NLmats = self.SOmats, self.NLmats
+        try:
+            self.basis = self.basis * (self.system.scale / self.defscale)
+            self.system.kpts = self.system.kpts * (self.system.scale / self.defscale)
+            self.system.unitCellVectors = self.system.unitCellVectors * (self.defscale / self.system.scale)
+            self.system.atomPos = self.system.atomPos * (self.defscale / self.system.scale)
 
+            nbv = self.basis.shape[0]
+            if self.spinor:
+                Htot = torch.zeros([2*nbv, 2*nbv], dtype=torch.complex128)
+            else:
+                Htot = torch.zeros([nbv, nbv], dtype=torch.complex128)
 
+            # kinetic energy (spin-diagonal: identical in both spin blocks).
+            # Vectorized over the basis to avoid a Python loop over (2*)nbv.
+            kvec = self.basis + self.system.kpts[kidx]
+            kin = (HBAR**2 / (2*MASS)) * (kvec * kvec).sum(dim=1)   # real, length nbv
+            if self.spinor:
+                kin = kin.repeat(2)                                 # up block then dn block
+            diag_idx = torch.arange(kin.shape[0])
+            Htot[diag_idx, diag_idx] = kin.to(Htot.dtype)
 
-        nbv = self.basis.shape[0]
-        if self.SObool:
-            Htot = torch.zeros([2*nbv, 2*nbv], dtype=torch.complex128)
-        else:
-            Htot = torch.zeros([nbv, nbv], dtype=torch.complex128)
-        
-        # kinetic energy
-        if self.SObool: top = 2*nbv
-        else: top = nbv
-        for i in range(top):
-            Htot[i,i] = HBAR**2 / (2*MASS) * torch.norm(self.basis[i%nbv] + self.system.kpts[kidx])**2
+            # local potential (carries the spin split when magnetic)
+            Htot = self.buildVlocMat(addMat=Htot)
 
-        # local potential
-        Htot = self.buildVlocMat(addMat=Htot)
-
-        if self.SObool:
-            store_SOmats = self.SOmats
-            if self.checknl:
-                store_NLmats = self.NLmats
-            self.SOmats, self.NLmats = self._get_deformed_cached_mats(kidx, scale)
-
-            # the below calls are kidx=0 because they index into the SOmats and NLmats
-            # arrays, for which there is only a single kpoint. There are no calls
-            # self.system.kpts[kidx] in these functions, so it does not cause any
-            # issues.
-            Htot = self.buildSOmat(0, addMat=Htot)
-            if self.checknl:
-                Htot = self.buildNLmat(0, addMat=Htot)
-
-        
-
-        # now return everything to its non-deformed values
-        self.basis *= (self.defscale / self.system.scale)
-        self.system.kpts *= (self.defscale / self.system.scale)
-        self.system.unitCellVectors *= (self.system.scale / self.defscale)
-        self.system.atomPos *= (self.system.scale / self.defscale)
-        if self.SObool:
-            self.SOmats = store_SOmats
-            if self.checknl:
+            # The SO and NL terms are deformed/added independently. We need the
+            # deformed cached matrices whenever either spin-orbit or the non-local
+            # potential is active.
+            if need_def_mats:
+                self.SOmats, self.NLmats = self._get_deformed_cached_mats(kidx, scale)
+                # the below calls are kidx=0 because they index into the SOmats and
+                # NLmats arrays, for which there is only a single kpoint. There are no
+                # calls self.system.kpts[kidx] in these functions, so it does not
+                # cause any issues.
+                if self.SObool:
+                    Htot = self.buildSOmat(0, addMat=Htot)
+                if self.NLbool and self.checknl:
+                    Htot = self.buildNLmat(0, addMat=Htot)
+        finally:
+            # Restore the non-deformed values (even if building H raised).
+            self.basis = store_basis
+            self.system.kpts = store_kpts
+            self.system.unitCellVectors = store_cell
+            self.system.atomPos = store_atomPos
+            if need_def_mats:
+                self.SOmats = store_SOmats
                 self.NLmats = store_NLmats
 
         return Htot
@@ -317,8 +578,10 @@ class Hamiltonian:
 
     def buildHtot_def_NEW(self, kidx, scale=1.01, verbosity=2, requires_grad=True):
         """
-        Just like the function above, but with the added flexibility of 
-        calculating at various k-points. 
+        Just like the function above, but with the added flexibility of
+        calculating at various k-points. The local potential (buildVlocMat) carries
+        the spin split when tot_magnetization != 0, so this builds the correct
+        spin-polarized deformed Hamiltonian as well.
         """
         if verbosity >= 3:
             print("***************************")
@@ -332,51 +595,61 @@ class Hamiltonian:
             print("***************************")
 
         self.defscale = self.system.scale * scale
-        # modify the relevent quantities, then modify them back after diagonalizing
-        self.basis *= (self.system.scale / self.defscale)
-        self.system.kpts *= (self.system.scale / self.defscale)
-        self.system.unitCellVectors *= (self.defscale / self.system.scale)
-        self.system.atomPos *= (self.defscale / self.system.scale)
+        # Deform the relevant quantities, then restore them after building H.
+        # Use OUT-OF-PLACE reassignment (not in-place *=): self.system.atomPos is a
+        # leaf that requires grad, and an in-place op on such a leaf raises. The
+        # originals are stashed and restored in the finally block below.
+        store_basis = self.basis
+        store_kpts = self.system.kpts
+        store_cell = self.system.unitCellVectors
+        store_atomPos = self.system.atomPos
+        need_def_mats = self.SObool or (self.NLbool and self.checknl)
+        store_SOmats, store_NLmats = self.SOmats, self.NLmats
+        try:
+            self.basis = self.basis * (self.system.scale / self.defscale)
+            self.system.kpts = self.system.kpts * (self.system.scale / self.defscale)
+            self.system.unitCellVectors = self.system.unitCellVectors * (self.defscale / self.system.scale)
+            self.system.atomPos = self.system.atomPos * (self.defscale / self.system.scale)
 
-        nbv = self.basis.shape[0]
-        if self.SObool:
-            Htot = torch.zeros([2*nbv, 2*nbv], dtype=torch.complex128)
-        else:
-            Htot = torch.zeros([nbv, nbv], dtype=torch.complex128)
-        
-        # kinetic energy
-        if self.SObool: top = 2*nbv
-        else: top = nbv
-        for i in range(top):
-            Htot[i,i] = HBAR**2 / (2*MASS) * torch.norm(self.basis[i%nbv] + self.system.kpts[kidx])**2
+            nbv = self.basis.shape[0]
+            if self.spinor:
+                Htot = torch.zeros([2*nbv, 2*nbv], dtype=torch.complex128)
+            else:
+                Htot = torch.zeros([nbv, nbv], dtype=torch.complex128)
 
-        # local potential
-        Htot = self.buildVlocMat(addMat=Htot)
+            # kinetic energy (spin-diagonal: identical in both spin blocks).
+            # Vectorized over the basis to avoid a Python loop over (2*)nbv.
+            kvec = self.basis + self.system.kpts[kidx]
+            kin = (HBAR**2 / (2*MASS)) * (kvec * kvec).sum(dim=1)   # real, length nbv
+            if self.spinor:
+                kin = kin.repeat(2)                                 # up block then dn block
+            diag_idx = torch.arange(kin.shape[0])
+            Htot[diag_idx, diag_idx] = kin.to(Htot.dtype)
 
-        if self.SObool:
-            store_SOmats = self.SOmats
-            if self.checknl:
-                store_NLmats = self.NLmats
-            self.SOmats, self.NLmats = self._get_deformed_cached_mats(kidx, scale)
+            # local potential (carries the spin split when magnetic)
+            Htot = self.buildVlocMat(addMat=Htot)
 
-            # the below calls are kidx=0 because they index into the SOmats and NLmats
-            # arrays, for which there is only a single kpoint. There are no calls
-            # self.system.kpts[kidx] in these functions, so it does not cause any
-            # issues.
-            Htot = self.buildSOmat(0, addMat=Htot)
-            if self.checknl:
-                Htot = self.buildNLmat(0, addMat=Htot)
-
-        
-
-        # now return everything to its non-deformed values
-        self.basis *= (self.defscale / self.system.scale)
-        self.system.kpts *= (self.defscale / self.system.scale)
-        self.system.unitCellVectors *= (self.system.scale / self.defscale)
-        self.system.atomPos *= (self.system.scale / self.defscale)
-        if self.SObool:
-            self.SOmats = store_SOmats
-            if self.checknl:
+            # The SO and NL terms are deformed/added independently. We need the
+            # deformed cached matrices whenever either spin-orbit or the non-local
+            # potential is active.
+            if need_def_mats:
+                self.SOmats, self.NLmats = self._get_deformed_cached_mats(kidx, scale)
+                # the below calls are kidx=0 because they index into the SOmats and
+                # NLmats arrays, for which there is only a single kpoint. There are no
+                # calls self.system.kpts[kidx] in these functions, so it does not
+                # cause any issues.
+                if self.SObool:
+                    Htot = self.buildSOmat(0, addMat=Htot)
+                if self.NLbool and self.checknl:
+                    Htot = self.buildNLmat(0, addMat=Htot)
+        finally:
+            # Restore the non-deformed values (even if building H raised).
+            self.basis = store_basis
+            self.system.kpts = store_kpts
+            self.system.unitCellVectors = store_cell
+            self.system.atomPos = store_atomPos
+            if need_def_mats:
+                self.SOmats = store_SOmats
                 self.NLmats = store_NLmats
 
         if not requires_grad: 
@@ -384,6 +657,89 @@ class Hamiltonian:
         return Htot
 
  
+    def _lsd_is_rspace(self):
+        """True when the LSD nets were trained in real space (init_LSD_train_space
+        = rspace): their output is Delta v(r), so both the local potential
+        (buildVlocMat) and the e-ph coupling (buildCouplingMats/compute_dV_dn) must
+        forward-FT r -> q rather than evaluate the net at reciprocal q."""
+        return str(self.NNConfig.get('init_LSD_train_space', 'qspace')).lower() == 'rspace'
+
+    def _lsd_rspace_grids(self):
+        """Lazily build & cache the (r-grid, uniform q-grid) used to turn a
+        real-space-trained LSD net into a q-space form factor. The r-grid matches
+        the pretraining target grid (pot_r_* : [0, 15] Bohr, 2048 pts) so the FT
+        reproduces the same q-space correction the net was trained to represent;
+        the q-grid is a fine uniform grid we FT onto once per atom and then
+        linearly interpolate at the actual |G_i - G_j| values."""
+        if getattr(self, "_lsd_rGrid", None) is None:
+            self._lsd_rGrid = torch.linspace(0.0, 15.0, 2048, dtype=torch.float64)
+            self._lsd_qGrid = torch.linspace(0.0, 41.0, 8192, dtype=torch.float64)
+        return self._lsd_rGrid, self._lsd_qGrid
+
+    def _lsd_dVdn_rspace(self, atomType, N_alpha, qvals):
+        """Descriptor Jacobian d Delta v(q)/dN for a real-space-trained LSD net,
+        the rspace counterpart of compute_dV_dn (used by the e-ph coupling chain
+        rule, Term 2). Delta v(q) = qSpacePot_ft(r, net([N,r]), q) is LINEAR in the
+        r-space output, so
+            d Delta v(q)/dN_a = qSpacePot_ft(r, d net([N,r])/dN_a, q).
+        (1) get the per-r Jacobian J[i,a] = d net([N,r_i])/dN_a in ONE backward pass
+        (each r sample owns its copy of N -- exactly the trick the q-space path uses
+        over q), then (2) apply the SAME forward FT + linear interpolation used for
+        the form factor (_lsd_qspace_formfactor), column by column, onto |G_i-G_j|.
+        Grids are shared with the form factor so Term 1 and Term 2 are consistent."""
+        rGrid, qGrid = self._lsd_rspace_grids()
+        r  = rGrid.to(qvals.dtype)
+        qG = qGrid.to(qvals.dtype)
+        nr = r.shape[0]
+        with torch.enable_grad():
+            N_rep = N_alpha.detach().view(1, -1).expand(nr, -1).clone().requires_grad_(True)  # (nr, n_descr)
+            x     = torch.cat([N_rep, r.view(-1, 1)], dim=1)
+            dv_r  = self.LSDmodels[atomType](x).view(-1)                       # (nr,)
+            # row i = d dv_r[i]/dN because dv_r[i] depends only on N_rep[i,:] (and r_i)
+            J = torch.autograd.grad(dv_r.sum(), N_rep, create_graph=False)[0]  # (nr, n_descr)
+        # forward spherical FT of every descriptor-derivative column onto qG
+        #   V(q) = 4*pi/q * sum_i J[i,:] r_i sin(q r_i) dr        (q > 0)
+        #   V(0) = 4*pi     * sum_i J[i,:] r_i^2 dr
+        dr = r[1] - r[0]
+        S  = torch.sin(torch.outer(qG, r))                                    # (nqg, nr)
+        M_qa = S @ (J * (r * dr).view(-1, 1))                                 # (nqg, n_descr)
+        dvq_grid = torch.empty_like(M_qa)
+        nz = qG > 1e-10
+        dvq_grid[nz]  = (4.0 * torch.pi / qG[nz]).view(-1, 1) * M_qa[nz]
+        dvq_grid[~nz] = 4.0 * torch.pi * (J * (r * r * dr).view(-1, 1)).sum(dim=0)   # q=0 limit
+        # linear interpolation of each column at the |G_i - G_j| values
+        qcol = qvals.view(-1).clamp(float(qG[0]), float(qG[-1]))
+        idx  = torch.searchsorted(qG, qcol, right=True).clamp(1, qG.numel() - 1)
+        w    = ((qcol - qG[idx - 1]) / (qG[idx] - qG[idx - 1])).view(-1, 1)
+        return dvq_grid[idx - 1] * (1 - w) + dvq_grid[idx] * w                # (M, n_descr)
+
+    def _lsd_qspace_formfactor(self, atomType, N_alpha, q):
+        """q-space LSD form factor for one atom whose net was trained in REAL space
+        (init_LSD_train_space = 'rspace'). The net maps [N, r] -> Delta v(r); we
+        forward spherical-FT that to
+            Delta v(q) = 4*pi/q * INT_0^inf r Delta v(r) sin(q r) dr
+        (utils.pp_func.qSpacePot_ft -- the exact transform the pretraining
+        diagnostics use, see init_LSD_train._plot_lsd_results) on a fine uniform
+        q-grid, then linearly interpolate onto the requested |G_i - G_j| column q.
+
+        This is both correct (an r-net evaluated directly at reciprocal q is
+        meaningless) and far lighter than the q-space path: the net is evaluated on
+        the (2048,) r-grid, not on the (nbv*nbv,) q-column."""
+        rGrid, qGrid = self._lsd_rspace_grids()
+        r  = rGrid.to(q.dtype)
+        qG = qGrid.to(q.dtype)
+        N_r  = N_alpha.view(1, -1).repeat(r.shape[0], 1)
+        x    = torch.cat([N_r, r.view(-1, 1)], dim=1)
+        dv_r = self.LSDmodels[atomType](x).view(-1)        # Delta v(r), envelope applied
+        dv_qG = qSpacePot_ft(r, dv_r, qG)                  # Delta v(q) on uniform grid
+        # linear interpolation of dv_qG at the |G_i - G_j| values.
+        qcol = q.view(-1).clamp(min=float(qG[0]), max=float(qG[-1]))
+        idx  = torch.searchsorted(qG, qcol, right=True).clamp(1, qG.numel() - 1)
+        q0, q1 = qG[idx - 1], qG[idx]
+        f0, f1 = dv_qG[idx - 1], dv_qG[idx]
+        dvq = f0 + (qcol - q0) / (q1 - q0) * (f1 - f0)
+        return dvq.view(-1, 1)
+
     def buildVlocMat(self, addMat=None):
         """
         Computes the local potential, either using the algebraic form
@@ -396,71 +752,181 @@ class Hamiltonian:
         gdiff = torch.stack([self.basis] * nbv, dim=1 ) - self.basis.repeat(nbv,1,1)
         q = torch.norm(gdiff, dim=2).view(-1,1)
 
+        # Every local form factor -- the base PP net, the spin field, and the LSD
+        # environment correction -- depends on q = |G_i - G_j| only, a SCALAR. On a
+        # plane-wave basis the nbv*nbv q-column has far fewer DISTINCT values than
+        # entries (differences of grid vectors fall on a few thousand shells), so we
+        # evaluate each net on the UNIQUE q's and scatter the result back through the
+        # inverse index. Reconstruction is a plain gather (q_unique[q_inv] == q
+        # bit-for-bit, so the form factors are reproduced to machine precision), and
+        # gradients w.r.t. net weights flow through the gather unchanged. The win is
+        # decisive for the per-atom LSD net (evaluated once per atom): it turns an
+        # O(nbv^2) forward -- which materializes an (nbv^2, n_descr) input and OOMs
+        # the qspace LSD path across the k-point workers -- into O(nUniqueQ), i.e.
+        # a few thousand rows. q is built from the fixed reciprocal basis (atom
+        # positions enter only the structure factor below), so it never requires
+        # grad and torch.unique is safe here.
+        q_flat = q.view(-1)
+        q_unique, q_inv = torch.unique(q_flat, return_inverse=True)
+        q_unique = q_unique.view(-1, 1)
 
         def compute_atomFF():
-            return self.model(torch.norm(gdiff, dim=2).view(-1,1))
-    
+            return self.model(q_unique)
+
+        def compute_b():
+            # spin/exchange field b(q); same form-factor shape as compute_atomFF
+            return self.spinModel(q_unique)
+
         if addMat is not None:
-            if self.SObool:
+            if self.spinor:
                 assert addMat.shape[0] == 2*nbv
                 assert addMat.shape[1] == 2*nbv
             Vmat = addMat
         else:
-            if self.SObool:
+            if self.spinor:
                 Vmat = torch.zeros([2*nbv, 2*nbv], dtype=torch.complex128)
             else:
                 Vmat = torch.zeros([nbv, nbv])
 
-        for alpha in range(self.system.getNAtoms()):
-            atomType = self.system.atomTypes[alpha]
-            gdiffDotTau = torch.sum(gdiff * self.system.atomPos[alpha], axis=2)
-            sfact_re = 1/self.system.getCellVolume() * torch.cos(gdiffDotTau)
-            sfact_im = 1/self.system.getCellVolume() * torch.sin(gdiffDotTau)
+        # The NN form factors depend only on q = |G_i - G_j|, not on the atom
+        # (the model output carries one column per atom *type*). Evaluate the
+        # model(s) ONCE here rather than once per atom in the loop below. This
+        # avoids rebuilding NAtoms identical copies of the autograd subgraph,
+        # which would otherwise make the compute-graph memory scale linearly
+        # with the number of atoms. Per-atom code just slices the right column.
+        # Each net is evaluated on the unique q's, then expanded back to the full
+        # (nbv*nbv, nType) form-factor column via the inverse index (q_inv).
+        if self.NN_locbool:
+            if self.NNConfig['checkpoint'] == 0:
+                atomFF_full = self.model(q_unique)[q_inv]
+            elif self.NNConfig['checkpoint'] == 1:
+                atomFF_full = checkpoint(compute_atomFF, use_reentrant=False)[q_inv]
+        if self.magBool:
+            if self.NNConfig['checkpoint'] == 0:
+                bff_full = self.spinModel(q_unique)[q_inv]
+            elif self.NNConfig['checkpoint'] == 1:
+                bff_full = checkpoint(compute_b, use_reentrant=False)[q_inv]
 
-            thisAtomIndex = np.where(self.system.atomTypes[alpha]==self.atomPPorder)[0]
-            if len(thisAtomIndex)!=1: 
+        # The local-potential matrix element is
+        #     V_{ij} = sum_alpha atomFF_{type(alpha)}(|G_i-G_j|) * sfact_alpha,
+        #     sfact_alpha = exp(+i (G_i-G_j).tau_alpha) / V_cell.
+        # The structure factor sfact_alpha is built from atom positions and
+        # G-vectors only -- it carries NO autograd graph -- while atomFF carries
+        # the (expensive) model graph. When atomFF depends only on the atom TYPE
+        # (the usual case), the sum over atoms of one type factorizes:
+        #     sum_{alpha in t} atomFF_t * sfact_alpha = atomFF_t * (sum_alpha sfact_alpha).
+        # So we accumulate the structure factors per type FIRST (grad-free) and do
+        # a single grad-tracked multiply per TYPE. The retained backward graph is
+        # then O(N_types) instead of O(N_atoms), which is what made memory grow
+        # ~linearly per atom. This is exact (the H sum is associative and same-type
+        # atoms share atomFF), so it reproduces the per-atom result to round-off.
+        #
+        # CONDITION: the factorization holds only when atomFF is type-shared. The
+        # local-environment (LSD) correction breaks that -- it adds a term that
+        # depends on each atom's descriptor N_alpha -- so when local_env_corr is on
+        # we fall back to the exact per-atom loop (unchanged behavior).
+        gdiff_norm = torch.norm(gdiff, dim=2)
+        invV = 1.0 / self.system.getCellVolume()
+
+        def type_index(atomType):
+            idx = np.where(atomType == self.atomPPorder)[0]
+            if len(idx) != 1:
                 raise ValueError("Type of atoms in PP. ")
-            thisAtomIndex = thisAtomIndex[0]
+            return idx[0]
 
+        def base_atomFF(atomType, thisAtomIndex):
+            # Spin-independent local form factor V0(|G_i-G_j|) for this atom type,
+            # including the long-range correction. Depends only on the type, so it
+            # is computed once per type (NN path slices the precomputed column).
             if self.NN_locbool:
-                # atomFF = self.model(torch.norm(gdiff, dim=2).view(-1,1))
-                if self.NNConfig['checkpoint']==0: 
-                    atomFF = self.model(torch.norm(gdiff, dim=2).view(-1,1))
-                elif self.NNConfig['checkpoint']==1: 
-                    atomFF = checkpoint(compute_atomFF, use_reentrant=False)
-                atomFF = atomFF[:, thisAtomIndex].view(nbv, nbv)
+                atomFF = atomFF_full[:, thisAtomIndex].view(nbv, nbv)
                 lr_coeff = self.PPparams[atomType][4]
-                atomFF = atomFF + long_range_correction(torch.norm(gdiff, dim=2), self.LRgamma, lr_coeff)
+                atomFF = atomFF + long_range_correction(gdiff_norm, self.LRgamma, lr_coeff)
             else:
-                # atomFF = pot_func(torch.norm(gdiff, dim=2), self.PPparams[atom])
-                atomFF = pot_funcLR(torch.norm(gdiff, dim=2), self.PPparams[atomType], self.LRgamma)
+                atomFF = pot_funcLR(gdiff_norm, self.PPparams[atomType], self.LRgamma)
+            return atomFF
 
-            if self.NNConfig["local_env_corr"]:
+        def add_contribution(atomFF, sfact, thisAtomIndex):
+            # Apply the spin/exchange split (when magnetic) and add atomFF * sfact
+            # into Vmat. `sfact` is complex (nbv,nbv): a per-type summed structure
+            # factor on the grouped path, or a single-atom one on the LSD path.
+            nonlocal Vmat
+            if self.magBool:
+                # Slice the per-type column from spinModel output computed once above.
+                bff = bff_full[:, thisAtomIndex].view(nbv, nbv)
+                atomFF_up = atomFF + bff
+                atomFF_dn = atomFF - bff
+            else:
+                atomFF_up = atomFF
+                atomFF_dn = atomFF
+
+            if self.spinor:
+                # local potential is spin-diagonal --> block diagonal; the up and
+                # down blocks carry V_up and V_down respectively.
+                Vmat[:nbv, :nbv] = Vmat[:nbv, :nbv] + atomFF_up * sfact
+                Vmat[nbv:, nbv:] = Vmat[nbv:, nbv:] + atomFF_dn * sfact
+            else:
+                Vmat = Vmat + atomFF * sfact
+
+        if self.NNConfig["local_env_corr"]:
+            # Per-atom path: the LSD correction depends on each atom's local
+            # environment (N_alpha), so atomFF is NOT shared across same-type atoms
+            # and the structure-factor sum cannot be collapsed by type.
+            #
+            # Two LSD flavours (init_LSD_train_space):
+            #   'qspace' (default): the net directly outputs the q-space form factor
+            #     Delta v(q); feed [N_alpha, q].
+            #   'rspace': the net outputs Delta v(r); we forward-FT it to q-space
+            #     (_lsd_qspace_formfactor). An r-net evaluated at reciprocal q would
+            #     be meaningless, so this branch is required for band-structure
+            #     prediction from real-space-trained LSD nets.
+            lsd_rspace = str(self.NNConfig.get('init_LSD_train_space', 'qspace')).lower() == 'rspace'
+            for alpha in range(self.system.getNAtoms()):
+                atomType = self.system.atomTypes[alpha]
+                thisAtomIndex = type_index(atomType)
+                gdiffDotTau = torch.sum(gdiff * self.system.atomPos[alpha], axis=2)
+                sfact = torch.complex(invV * torch.cos(gdiffDotTau), invV * torch.sin(gdiffDotTau))
+
+                atomFF = base_atomFF(atomType, thisAtomIndex)
+
                 descriptors = self.system.env_descriptors[atomType]
                 indx_alpha = torch.where(self.system.atom_indices[atomType] == alpha)[0].squeeze(0)
                 N_alpha = descriptors[indx_alpha, :]
-                
-                N_alphas = N_alpha.repeat(q.shape[0], 1)
-                
-                x_input = torch.cat([N_alphas, q], dim=1)
-                # x_ref_input = torch.cat([zeros, q], dim=1)
+                # Evaluate the LSD net on the UNIQUE q's for this atom (its
+                # descriptor N_alpha is constant across the whole q-column, so the
+                # correction depends on q alone), then scatter back with q_inv.
+                if lsd_rspace:
+                    dvq_u = self._lsd_qspace_formfactor(atomType, N_alpha, q_unique).view(-1)
+                    atomFF = atomFF + dvq_u[q_inv].view(nbv, nbv)
+                else:
+                    N_alphas = N_alpha.repeat(q_unique.shape[0], 1)
+                    x_input = torch.cat([N_alphas, q_unique], dim=1)
+                    dvq_u = self.LSDmodels[atomType](x_input).view(-1)
+                    atomFF = atomFF + dvq_u[q_inv].view(nbv, nbv)
 
-                # rSpaceLSD = self.LSDmodels[atomType](x_input)
-                # print(f"shape of vr = {vr.shape}, rSpaceLSD = {rSpaceLSD.shape}")
-                # qSpaceLSD = spherical_ft(vr, rSpaceLSD, q)
-                # atomFF += qSpaceLSD.view(nbv, nbv)
-                # print(f"Added q LSD")
-                atomFF += self.LSDmodels[atomType](x_input).view(nbv, nbv)
-                
-            if self.SObool:
-                # local potential has delta function on spin --> block diagonal
-                Vmat[:nbv, :nbv] = Vmat[:nbv, :nbv] + atomFF * torch.complex(sfact_re, sfact_im)
-                Vmat[nbv:, nbv:] = Vmat[nbv:, nbv:] + atomFF * torch.complex(sfact_re, sfact_im)
-            else:
-                #sfact = torch.complex(sfact_re, sfact_im)
-                #print(sfact.dtype)
-                #print((sfact*atomFF)[:8, :8])
-                Vmat = Vmat + atomFF * torch.complex(sfact_re, sfact_im)
+                add_contribution(atomFF, sfact, thisAtomIndex)
+        else:
+            # Per-type path: accumulate the (grad-free) structure factors over all
+            # atoms of each type, then do one grad-tracked multiply per type.
+            type_sfact_re = {}
+            type_sfact_im = {}
+            for alpha in range(self.system.getNAtoms()):
+                atomType = self.system.atomTypes[alpha]
+                gdiffDotTau = torch.sum(gdiff * self.system.atomPos[alpha], axis=2)
+                s_re = invV * torch.cos(gdiffDotTau)
+                s_im = invV * torch.sin(gdiffDotTau)
+                if atomType in type_sfact_re:
+                    type_sfact_re[atomType] = type_sfact_re[atomType] + s_re
+                    type_sfact_im[atomType] = type_sfact_im[atomType] + s_im
+                else:
+                    type_sfact_re[atomType] = s_re
+                    type_sfact_im[atomType] = s_im
+
+            for atomType in type_sfact_re:
+                thisAtomIndex = type_index(atomType)
+                sfact = torch.complex(type_sfact_re[atomType], type_sfact_im[atomType])
+                atomFF = base_atomFF(atomType, thisAtomIndex)
+                add_contribution(atomFF, sfact, thisAtomIndex)
 
         return Vmat
 
@@ -569,7 +1035,7 @@ class Hamiltonian:
         nbv = self.basis.shape[0]
         kidx, SOwidth, defbool, idxGap = args
         # Allocate a local matrix for this k-point
-        mat = np.zeros((self.system.getNAtoms(), 2*nbv, 2*nbv), dtype=np.complex128)
+        mat = np.zeros((self.nMatGroups, 2*nbv, 2*nbv), dtype=np.complex128)
         self.initSOmat_fast_oneKpt(kidx, mat, SOwidth, defbool, idxGap)
         gc.collect()
         return (kidx, mat)
@@ -606,23 +1072,35 @@ class Hamiltonian:
         else:
             nkp = self.system.getNKpts()
         
-        if (self.NNConfig["num_cores"] == 0) or (self.NNConfig["pool_initSO"] == 0):
-            # serial path
-            SOmats_4d = np.zeros((nkp, self.system.getNAtoms(), 2*nbv, 2*nbv), dtype=np.complex128)
-            for kidx in range(nkp):
-                self.initSOmat_fast_oneKpt(kidx, SOmats_4d[kidx], SOwidth, defbool, idxGap)
-                gc.collect()
-            
-        else:
-            print(f"Initializing with {self.NNConfig['num_cores']} pools\n")
-            args_list = [(kidx, SOwidth, defbool, idxGap) for kidx in range(nkp)]
-            with mp.Pool(self.NNConfig['num_cores']) as pool:
-                results = pool.map(self._wrap_initSOmat, args_list)
+        # Single result buffer that every k-point writes into directly. This is
+        # the only large allocation: workers fill disjoint k-point slices in
+        # place, so we never hold a second copy of the matrices.
+        SOmats_4d = np.zeros((nkp, self.nMatGroups, 2*nbv, 2*nbv), dtype=np.complex128)
 
-            # collect into big array
-            SOmats_4d = np.zeros((nkp, self.system.getNAtoms(), 2*nbv, 2*nbv), dtype=np.complex128)
-            for kidx, mat in results:
-                SOmats_4d[kidx] = mat
+        mode = self._init_parallel_mode(self.NNConfig.get("pool_initSO", 0), nkp)
+        with PROF.time("init_SO"):
+            if mode == "thread":
+                # OpenMP-style shared-memory parallelism over k-points. The SO
+                # integral is heavy numpy/scipy (erf, exp, tensordot) that releases
+                # the GIL, so threads give real parallelism with no per-worker copy
+                # of the Hamiltonian and no IPC/pickling overhead.
+                n_workers = min(init_thread_count(self.NNConfig.get("num_threads", 0)), nkp)
+                print(f"Initializing SO mats with {n_workers} shared-memory threads\n", flush=True)
+                with ThreadPoolExecutor(max_workers=n_workers) as ex:
+                    list(ex.map(
+                        lambda kidx: self.initSOmat_fast_oneKpt(kidx, SOmats_4d[kidx], SOwidth, defbool, idxGap),
+                        range(nkp)))
+            elif mode == "process":
+                print(f"Initializing SO mats with {self.NNConfig['num_cores']} processes\n", flush=True)
+                args_list = [(kidx, SOwidth, defbool, idxGap) for kidx in range(nkp)]
+                with mp.Pool(self.NNConfig['num_cores']) as pool:
+                    results = pool.map(self._wrap_initSOmat, args_list)
+                for kidx, mat in results:
+                    SOmats_4d[kidx] = mat
+            else:
+                for kidx in range(nkp):
+                    self.initSOmat_fast_oneKpt(kidx, SOmats_4d[kidx], SOwidth, defbool, idxGap)
+                    gc.collect()
 
         return SOmats_4d
 
@@ -695,6 +1173,11 @@ class Hamiltonian:
                             np.stack([gjkp]*nbv, axis=0), axisa=-1, axisb=-1, axisc=-1)
         
         for alpha in range(self.system.getNAtoms()):
+            # Zero SO/NL prefactors -> this atom's group matrix is identically
+            # zero. Skip the structure-factor accumulation entirely; the slot was
+            # pre-allocated as np.zeros and is left untouched (see zeroMatGroup).
+            if self.zeroMatGroup[self.atomToGroup[alpha]]:
+                continue
             gdiffDotTau = gdiff * self.system.atomPos[alpha]
             gdiffDotTau = np.sum(gdiffDotTau.numpy(force=True), axis=2)
             sfact_re = 1 / self.system.getCellVolume() * np.cos(gdiffDotTau)
@@ -705,25 +1188,25 @@ class Hamiltonian:
             # -i * gcp dot S_up,up is pure imag: -i/2 * (gcp.z)
             real_part = prefactor * isum * 0.5 * gcross[:,:, 2] * sfact_im
             im_part = prefactor * isum * -0.5 * gcross[:,:, 2] * sfact_re
-            SOmats_oneKpt_toFill[alpha, :nbv, :nbv] = real_part + 1j * im_part
+            SOmats_oneKpt_toFill[self.atomToGroup[alpha], :nbv, :nbv] += real_part + 1j * im_part
 
             # dn dn
             # -i * gcp dot S_dn,dn is pure imag: i/2 * (gcp.z)
             real_part = prefactor * isum * -0.5 * gcross[:,:, 2] * sfact_im
             im_part = prefactor * isum * 0.5 * gcross[:,:, 2] * sfact_re
-            SOmats_oneKpt_toFill[alpha, nbv:, nbv:] = real_part + 1j * im_part
+            SOmats_oneKpt_toFill[self.atomToGroup[alpha], nbv:, nbv:] += real_part + 1j * im_part
 
             # up dn
             # -i * gcp dot S_up,dn is: -i/2 * (gcp.x) - 1/2 * (gcp.y)
             real_part = prefactor * isum * (0.5 * gcross[:,:, 0] * sfact_im -0.5 * gcross[:,:, 1] * sfact_re)
             im_part = prefactor * isum * (-0.5 * gcross[:,:, 0] * sfact_re -0.5 * gcross[:,:, 1] * sfact_im)
-            SOmats_oneKpt_toFill[alpha, :nbv, nbv:] = real_part + 1j * im_part
+            SOmats_oneKpt_toFill[self.atomToGroup[alpha], :nbv, nbv:] += real_part + 1j * im_part
 
             # dn up
             # -i * gcp dot S_dn,up is: -i/2 * (gcp.x) + 1/2 * (gcp.y)
             real_part = prefactor * isum * (0.5 * gcross[:,:, 0] * sfact_im + 0.5 * gcross[:,:, 1] * sfact_re)
             im_part = prefactor * isum * (-0.5 * gcross[:,:, 0] * sfact_re + 0.5 * gcross[:,:, 1] * sfact_im)
-            SOmats_oneKpt_toFill[alpha, nbv:, :nbv] = real_part + 1j * im_part
+            SOmats_oneKpt_toFill[self.atomToGroup[alpha], nbv:, :nbv] += real_part + 1j * im_part
         return
 
 
@@ -754,11 +1237,14 @@ class Hamiltonian:
         else:
             nkp = self.system.getNKpts()
         
+        # NL matrices match the Hamiltonian dimension: 2*nbv with spinors, nbv
+        # otherwise (block-diagonal, identical in both spin blocks).
+        ndim = 2*nbv if self.spinor else nbv
         NLmats = np.empty([nkp, self.system.getNAtoms(), 2], dtype=object)
         for id1 in range(nkp):
             for id2 in range(self.system.getNAtoms()):
                 for id3 in [0,1]:
-                    NLmats[id1,id2,id3] = torch.zeros([2*nbv, 2*nbv], dtype=torch.complex128)
+                    NLmats[id1,id2,id3] = torch.zeros([ndim, ndim], dtype=torch.complex128)
 
         # this can be parallelized over kpoints, but it's not critical since
         # this is only done once during initialization
@@ -809,7 +1295,10 @@ class Hamiltonian:
                             sfact_re = 1 / self.system.getCellVolumeDef() * torch.cos(gdiffDotTau)
                             sfact_im = 1 / self.system.getCellVolumeDef() * torch.sin(gdiffDotTau)
                     
-                        # This potential is block diagonal on spin
+                        # This potential is block diagonal on spin AND identical
+                        # in both spin blocks. Fill the dn-dn block only when the
+                        # Hamiltonian is a spinor (2*nbv); otherwise the single
+                        # up-up block is all that is needed.
                         # up up, 1st integral
                         real_part = prefactor * isum1 * gdot * sfact_re
                         im_part = prefactor * isum1 * gdot * sfact_im
@@ -819,14 +1308,15 @@ class Hamiltonian:
                         im_part = prefactor * isum2 * gdot * sfact_im
                         NLmats[kidx,alpha,1][i,j] = torch.complex(real_part, im_part)
 
-                        # dn dn, 1st integral
-                        real_part = prefactor * isum1 * gdot * sfact_re
-                        im_part = prefactor * isum1 * gdot * sfact_im
-                        NLmats[kidx,alpha,0][i+nbv, j+nbv] = torch.complex(real_part, im_part)
-                        # 2nd integral
-                        real_part = prefactor * isum2 * gdot * sfact_re
-                        im_part = prefactor * isum2 * gdot * sfact_im
-                        NLmats[kidx,alpha,1][i+nbv, j+nbv] = torch.complex(real_part, im_part)
+                        if self.spinor:
+                            # dn dn, 1st integral
+                            real_part = prefactor * isum1 * gdot * sfact_re
+                            im_part = prefactor * isum1 * gdot * sfact_im
+                            NLmats[kidx,alpha,0][i+nbv, j+nbv] = torch.complex(real_part, im_part)
+                            # 2nd integral
+                            real_part = prefactor * isum2 * gdot * sfact_re
+                            im_part = prefactor * isum2 * gdot * sfact_im
+                            NLmats[kidx,alpha,1][i+nbv, j+nbv] = torch.complex(real_part, im_part)
 
         return NLmats
 
@@ -834,8 +1324,11 @@ class Hamiltonian:
     def _wrap_initNLmat(self, args):
         nbv = self.basis.shape[0]
         kidx, width1, width2, shift, defbool, idxGap = args
-        # Allocate a local matrix for this k-point
-        mat = np.zeros((self.system.getNAtoms(), 2, 2*nbv, 2*nbv), dtype=np.complex128)
+        # Allocate a local matrix for this k-point. Dimension matches the
+        # Hamiltonian: 2*nbv with spinors, nbv otherwise (NL is block-diagonal
+        # and identical in both spin blocks, so the single block suffices).
+        ndim = 2*nbv if self.spinor else nbv
+        mat = np.zeros((self.nMatGroups, 2, ndim, ndim), dtype=np.complex128)
         self.initNLmat_fast_oneKpt(kidx, mat, width1, width2, shift, defbool, idxGap)
         gc.collect()
         return (kidx, mat)
@@ -875,23 +1368,40 @@ class Hamiltonian:
         else:
             nkp = self.system.getNKpts()
         
-        # this can be parallelized over kpoints, but it's not critical since
-        # this is only done once during initialization
-        if (self.NNConfig["num_cores"] == 0) or (self.NNConfig["pool_initNL"] == 0):
-          NLmats_5d = np.zeros((nkp, self.system.getNAtoms(), 2, 2*nbv, 2*nbv), dtype=np.complex128)
-          for kidx in range(nkp):
-              self.initNLmat_fast_oneKpt(kidx, NLmats_5d[kidx], width1, width2, shift, defbool, idxGap)
-              gc.collect()
-        else:
-            print(f"Initializing with {self.NNConfig['num_cores']} pools\n")
-            args_list = [(kidx, width1, width2, shift, defbool, idxGap) for kidx in range(nkp)]
-            with mp.Pool(self.NNConfig['num_cores']) as pool:
-                results = pool.map(self._wrap_initNLmat, args_list)
+        # NL matrices are sized to match the Hamiltonian: 2*nbv with spinors,
+        # nbv otherwise (the NL potential is block-diagonal and identical across
+        # spin blocks, so the single block is sufficient when spinors are off).
+        ndim = 2*nbv if self.spinor else nbv
 
-            # collect into big array
-            NLmats_5d = np.zeros((nkp, self.system.getNAtoms(), 2, 2*nbv, 2*nbv), dtype=np.complex128)
-            for kidx, mat in results:
-                NLmats_5d[kidx] = mat
+        # Single result buffer that every k-point writes into directly. This is
+        # the only large allocation: workers fill disjoint k-point slices in
+        # place, so we never hold a second copy of the matrices.
+        NLmats_5d = np.zeros((nkp, self.nMatGroups, 2, ndim, ndim), dtype=np.complex128)
+
+        mode = self._init_parallel_mode(self.NNConfig.get("pool_initNL", 0), nkp)
+        with PROF.time("init_NL"):
+            if mode == "thread":
+                # OpenMP-style shared-memory parallelism over k-points. The non-local
+                # integral is dominated by scipy quad_vec / numpy work that releases
+                # the GIL, so threads give real parallelism with no per-worker copy of
+                # the Hamiltonian and no IPC/pickling overhead (low memory).
+                n_workers = min(init_thread_count(self.NNConfig.get("num_threads", 0)), nkp)
+                print(f"Initializing NL mats with {n_workers} shared-memory threads\n", flush=True)
+                with ThreadPoolExecutor(max_workers=n_workers) as ex:
+                    list(ex.map(
+                        lambda kidx: self.initNLmat_fast_oneKpt(kidx, NLmats_5d[kidx], width1, width2, shift, defbool, idxGap),
+                        range(nkp)))
+            elif mode == "process":
+                print(f"Initializing NL mats with {self.NNConfig['num_cores']} processes\n", flush=True)
+                args_list = [(kidx, width1, width2, shift, defbool, idxGap) for kidx in range(nkp)]
+                with mp.Pool(self.NNConfig['num_cores']) as pool:
+                    results = pool.map(self._wrap_initNLmat, args_list)
+                for kidx, mat in results:
+                    NLmats_5d[kidx] = mat
+            else:
+                for kidx in range(nkp):
+                    self.initNLmat_fast_oneKpt(kidx, NLmats_5d[kidx], width1, width2, shift, defbool, idxGap)
+                    gc.collect()
 
         return NLmats_5d
     
@@ -970,30 +1480,40 @@ class Hamiltonian:
         prefactor[ids] = 12.0 * np.pi / denom[ids]
 
         for alpha in range(self.system.getNAtoms()):
+            # Zero SO/NL prefactors -> this atom's group matrix is identically
+            # zero. Skip the structure-factor accumulation entirely; the slot was
+            # pre-allocated as np.zeros and is left untouched (see zeroMatGroup).
+            if self.zeroMatGroup[self.atomToGroup[alpha]]:
+                continue
             gdiffDotTau = gdiff * self.system.atomPos[alpha]
             gdiffDotTau = np.sum(gdiffDotTau.numpy(force=True), axis=2)
             sfact_re = 1 / self.system.getCellVolume() * np.cos(gdiffDotTau)
             sfact_im = 1 / self.system.getCellVolume() * np.sin(gdiffDotTau)
-            
-        
-            # This potential is block diagonal on spin
+
+
+            # This potential is block diagonal on spin AND identical in both spin
+            # blocks. The destination array is sized 2*nbv when self.spinor (fill
+            # both the up-up and dn-dn blocks) and nbv otherwise (fill the single
+            # block; its eigenvalues are the distinct spatial bands, returned
+            # directly without spin doubling in calcEigValsAtK).
             # up up, 1st integral
             real_part = prefactor * isum1 * gdot * sfact_re
             im_part = prefactor * isum1 * gdot * sfact_im
-            NLmats_oneKpt_toFill[alpha,0, :nbv, :nbv] = real_part + 1j* im_part
+            NLmats_oneKpt_toFill[self.atomToGroup[alpha],0, :nbv, :nbv] += real_part + 1j* im_part
             # 2nd integral
             real_part = prefactor * isum2 * gdot * sfact_re
             im_part = prefactor * isum2 * gdot * sfact_im
-            NLmats_oneKpt_toFill[alpha,1, :nbv, :nbv] = real_part + 1j * im_part
+            NLmats_oneKpt_toFill[self.atomToGroup[alpha],1, :nbv, :nbv] += real_part + 1j * im_part
 
-            # dn dn, 1st integral
-            real_part = prefactor * isum1 * gdot * sfact_re
-            im_part = prefactor * isum1 * gdot * sfact_im
-            NLmats_oneKpt_toFill[alpha,0, nbv:, nbv:] = real_part + 1j * im_part
-            # 2nd integral
-            real_part = prefactor * isum2 * gdot * sfact_re
-            im_part = prefactor * isum2 * gdot * sfact_im
-            NLmats_oneKpt_toFill[alpha,1, nbv:, nbv:] = real_part + 1j * im_part
+            if self.spinor:
+                # dn dn, 1st integral
+                real_part = prefactor * isum1 * gdot * sfact_re
+                im_part = prefactor * isum1 * gdot * sfact_im
+                NLmats_oneKpt_toFill[self.atomToGroup[alpha],0, nbv:, nbv:] += real_part + 1j * im_part
+                # 2nd integral
+                real_part = prefactor * isum2 * gdot * sfact_re
+                im_part = prefactor * isum2 * gdot * sfact_im
+                NLmats_oneKpt_toFill[self.atomToGroup[alpha],1, nbv:, nbv:] += real_part + 1j * im_part
         return
     
     
@@ -1011,7 +1531,7 @@ class Hamiltonian:
                 print("WARNING: Didn't find precomputed SOmats stored in shared memory. This buildSOmat could drastically slow down multiprocessing parallelization.")
             if self.SOmats is None: 
                 print("WARNING. THIS WILL BE SLOW. Attempting to build the SOmat, but 1) no precomputed SOmats are stored in shared memory, 2) no cached SOmatrices in the ham class. \nCalculating the SOmats for each kpt on the fly. ")
-                SOmats_kidx = np.zeros((self.system.getNAtoms(), 2*self.basis.shape[0], 2*self.basis.shape[0]), dtype=np.complex128)
+                SOmats_kidx = np.zeros((self.nMatGroups, 2*self.basis.shape[0], 2*self.basis.shape[0]), dtype=np.complex128)
                 self.initSOmat_fast_oneKpt(kidx, SOmats_kidx)
             else: 
                 SOmats_kidx = self.SOmats[kidx]
@@ -1026,13 +1546,17 @@ class Hamiltonian:
         else:
             SOmatf = torch.zeros([2*nbv, 2*nbv], dtype=torch.complex128)
         
-        for alpha in range(self.system.getNAtoms()):
-            if isinstance(SOmats_kidx[alpha], torch.Tensor):
-                tmp = SOmats_kidx[alpha]
+        for g in range(self.nMatGroups):
+            # Zero-prefactor group contributes nothing; its cached matrix is zero
+            # and stays zero (only sound with fixed prefactors; see zeroMatGroup).
+            if self.zeroMatGroup[g]:
+                continue
+            if isinstance(SOmats_kidx[g], torch.Tensor):
+                tmp = SOmats_kidx[g]
             else:
-                tmp = torch.tensor(SOmats_kidx[alpha])
+                tmp = torch.tensor(SOmats_kidx[g])
 
-            SOmatf = SOmatf + tmp * self.PPparams[self.system.atomTypes[alpha]][5]
+            SOmatf = SOmatf + tmp * self.PPparams[self.matGroupTypes[g]][5]
 
         return SOmatf
     
@@ -1049,40 +1573,90 @@ class Hamiltonian:
         if preComp_NLmats_kidx is None: 
             if self.NNConfig['num_cores'] != 0:
                 print("WARNING: Didn't find precomputed NLmats stored in shared memory. This buildNLmat could drastically slow down multiprocessing parallelization.")
-            if self.NLmats is None: 
+            if self.NLmats is None:
                 print("WARNING. THIS WILL BE SLOW. Attempting to build the NLmat, but 1) no precomputed NLmats are stored in shared memory, 2) no cached NL matrices in the ham class. \nCalculating the NLmats on the fly. ")
-                NLmats_kidx = np.zeros((self.system.getNAtoms(), 2, 2*self.basis.shape[0], 2*self.basis.shape[0]), dtype=np.complex128)
+                ndim = 2*self.basis.shape[0] if self.spinor else self.basis.shape[0]
+                NLmats_kidx = np.zeros((self.nMatGroups, 2, ndim, ndim), dtype=np.complex128)
                 self.initNLmat_fast_oneKpt(kidx, NLmats_kidx)
-            else: 
+            else:
                 NLmats_kidx = self.NLmats[kidx]
-        else: 
+        else:
             NLmats_kidx = preComp_NLmats_kidx
-        
+
         nbv = self.basis.shape[0]
+        # The NL matrix matches the Hamiltonian dimension: 2*nbv with spinors,
+        # nbv otherwise.
+        ndim = 2*nbv if self.spinor else nbv
         if addMat is not None:
-            assert addMat.shape[0] == 2*nbv
-            assert addMat.shape[1] == 2*nbv
+            assert addMat.shape[0] == ndim
+            assert addMat.shape[1] == ndim
             NLmatf = addMat
         else:
-            NLmatf = torch.zeros([2*nbv, 2*nbv], dtype=torch.complex128)
+            NLmatf = torch.zeros([ndim, ndim], dtype=torch.complex128)
         
-        for alpha in range(self.system.getNAtoms()):
-            if isinstance(NLmats_kidx[alpha,0], torch.Tensor):
-                tmp1 = NLmats_kidx[alpha,0]
+        for g in range(self.nMatGroups):
+            # Zero-prefactor group contributes nothing; its cached matrix is zero
+            # and stays zero (only sound with fixed prefactors; see zeroMatGroup).
+            if self.zeroMatGroup[g]:
+                continue
+            if isinstance(NLmats_kidx[g,0], torch.Tensor):
+                tmp1 = NLmats_kidx[g,0]
             else:
-                tmp1 = torch.tensor(NLmats_kidx[alpha,0])
-            if isinstance(NLmats_kidx[alpha,1], torch.Tensor):
-                tmp2 = NLmats_kidx[alpha,1]
+                tmp1 = torch.tensor(NLmats_kidx[g,0])
+            if isinstance(NLmats_kidx[g,1], torch.Tensor):
+                tmp2 = NLmats_kidx[g,1]
             else:
-                tmp2 = torch.tensor(NLmats_kidx[alpha,1])
+                tmp2 = torch.tensor(NLmats_kidx[g,1])
 
-            NLmatf = (NLmatf + tmp1 * self.PPparams[self.system.atomTypes[alpha]][6]
-                             + tmp2 * self.PPparams[self.system.atomTypes[alpha]][7] )
+            NLmatf = (NLmatf + tmp1 * self.PPparams[self.matGroupTypes[g]][6]
+                             + tmp2 * self.PPparams[self.matGroupTypes[g]][7] )
 
         return NLmatf
 
 
-    def calcEigValsAtK(self, kidx, cachedMats_info=None, requires_grad=True, verbosity=0, def_H=False, def_scale=0.01):
+    def _mat_cache_path(self, kind, kidx):
+        """
+        Filesystem path for a disk-cached SO/NL matrix file. 'kind' is "SOmats" or
+        "NLmats". Files are labeled by the per-job shm tag (so concurrent jobs in
+        the same working directory never collide) and live under ./<mat_cache_dir>/.
+        Mirrors the in-memory shared-memory segment names exactly, with a .npy
+        suffix. Used by both the build side (initAndCacheHams) and the per-k-point
+        load in calcEigValsAtK.
+        """
+        return os.path.join(self.mat_cache_dir,
+                            f"{kind}_{self.shm_tag}_{self.iSystem}_{kidx}.npy")
+
+    def buildHtot_cached(self, kidx, cachedMats_info=None, requires_grad=True, precomp_Vloc=None):
+        """Return the full dense Htot at k-index `kidx`, loading the SO/NL matrices
+        from the shared-memory / disk cache exactly as calcEigValsAtK does. Provided
+        for the symmetry-block path (utils.symmetry), which needs the DENSE H (not
+        just eigenvalues) to form B^dag H B. Isolated from calcEigValsAtK so the
+        production eigenvalue path is untouched; the shm-load block below mirrors
+        calcEigValsAtK's loader and must be kept in sync with it."""
+        if cachedMats_info is None:
+            preComp_SOmats_kidx = None
+            preComp_NLmats_kidx = None
+        else:
+            if self.SObool:
+                if self.disk_cache:
+                    preComp_SOmats_kidx = np.load(self._mat_cache_path("SOmats", kidx))
+                else:
+                    shm_SOmats = shared_memory.SharedMemory(name=f"SOmats_{self.shm_tag}_{self.iSystem}_{kidx}")
+                    preComp_SOmats_kidx = np.ndarray(cachedMats_info[f"SO_{self.iSystem}_{kidx}"]['shape'], dtype=cachedMats_info[f"SO_{self.iSystem}_{kidx}"]['dtype'], buffer=shm_SOmats.buf)
+            else:
+                preComp_SOmats_kidx = None
+            if self.NLbool and self.checknl:
+                if self.disk_cache:
+                    preComp_NLmats_kidx = np.load(self._mat_cache_path("NLmats", kidx))
+                else:
+                    shm_NLmats = shared_memory.SharedMemory(name=f"NLmats_{self.shm_tag}_{self.iSystem}_{kidx}")
+                    preComp_NLmats_kidx = np.ndarray(cachedMats_info[f"NL_{self.iSystem}_{kidx}"]['shape'], dtype=cachedMats_info[f"NL_{self.iSystem}_{kidx}"]['dtype'], buffer=shm_NLmats.buf)
+            else:
+                preComp_NLmats_kidx = None
+        H = self.buildHtot(kidx, preComp_SOmats_kidx, preComp_NLmats_kidx, requires_grad, precomp_Vloc=precomp_Vloc)
+        return H if requires_grad else H.detach()
+
+    def calcEigValsAtK(self, kidx, cachedMats_info=None, requires_grad=True, verbosity=0, def_H=False, def_scale=0.01, precomp_Vloc=None):
         '''
         This function builds the Htot at a certain kpoint that is given as the input, 
         digonalizes the Htot, and obtains the eigenvalues at this kpoint. 
@@ -1091,44 +1665,97 @@ class Hamiltonian:
         nbands = self.system.nBands
         eigVals = torch.zeros(nbands)
 
-        if (cachedMats_info is None) and (self.SObool==False):    # proceed as normal. Won't even go into buildSO or buildNL. Need to pass None into buildSO and buildNL
+        if (cachedMats_info is None):
+            # No cached matrices in shared memory. buildSOmat / buildNLmat handle
+            # the SObool==False / NLbool==False cases by simply not being called.
             preComp_SOmats_kidx = None
             preComp_NLmats_kidx = None
-        elif (cachedMats_info is None) and (self.SObool==True):   # no cached matrices in the shared memory
-            preComp_SOmats_kidx = None
-            preComp_NLmats_kidx = None     # functions buildSOmat and buildNLmat will handle these cases
-        elif (cachedMats_info is not None): 
-            start_time = time.time() if self.NNConfig['runtime_flag'] else None
-            shm_SOmats = shared_memory.SharedMemory(name=f"SOmats_{self.iSystem}_{kidx}")
-            preComp_SOmats_kidx = np.ndarray(cachedMats_info[f"SO_{self.iSystem}_{kidx}"]['shape'], dtype=cachedMats_info[f"SO_{self.iSystem}_{kidx}"]['dtype'], buffer=shm_SOmats.buf)
-            if self.checknl:
-                shm_NLmats = shared_memory.SharedMemory(name=f"NLmats_{self.iSystem}_{kidx}")
-                preComp_NLmats_kidx = np.ndarray(cachedMats_info[f"NL_{self.iSystem}_{kidx}"]['shape'], dtype=cachedMats_info[f"NL_{self.iSystem}_{kidx}"]['dtype'], buffer=shm_NLmats.buf)
-            else: 
-                preComp_NLmats_kidx = None
-            end_time = time.time() if self.NNConfig['runtime_flag'] else None
-            print(f"Loading shared memory, elapsed time: {(end_time - start_time):.2f} seconds") if self.NNConfig['runtime_flag'] else None
-        else: 
+        elif (cachedMats_info is not None):
+            # The SO and NL matrices live in shared memory independently: load the
+            # SO matrices only when spin-orbit is active, and the NL matrices only
+            # when the non-local potential is active.
+            with PROF.time("shm_load"):
+                if self.SObool:
+                    if self.disk_cache:
+                        # Load just this k-point's SO matrices from disk (one .npy
+                        # per k-point); they leave RAM again when this scope exits.
+                        preComp_SOmats_kidx = np.load(self._mat_cache_path("SOmats", kidx))
+                    else:
+                        shm_SOmats = shared_memory.SharedMemory(name=f"SOmats_{self.shm_tag}_{self.iSystem}_{kidx}")
+                        preComp_SOmats_kidx = np.ndarray(cachedMats_info[f"SO_{self.iSystem}_{kidx}"]['shape'], dtype=cachedMats_info[f"SO_{self.iSystem}_{kidx}"]['dtype'], buffer=shm_SOmats.buf)
+                else:
+                    preComp_SOmats_kidx = None
+                if self.NLbool and self.checknl:
+                    if self.disk_cache:
+                        preComp_NLmats_kidx = np.load(self._mat_cache_path("NLmats", kidx))
+                    else:
+                        shm_NLmats = shared_memory.SharedMemory(name=f"NLmats_{self.shm_tag}_{self.iSystem}_{kidx}")
+                        preComp_NLmats_kidx = np.ndarray(cachedMats_info[f"NL_{self.iSystem}_{kidx}"]['shape'], dtype=cachedMats_info[f"NL_{self.iSystem}_{kidx}"]['dtype'], buffer=shm_NLmats.buf)
+                else:
+                    preComp_NLmats_kidx = None
+        else:
             raise ValueError("Error in calcEigValsAtK. ")
 
-        start_time = time.time() if self.NNConfig['runtime_flag'] else None
-        if not def_H: 
-            H = self.buildHtot(kidx, preComp_SOmats_kidx, preComp_NLmats_kidx, requires_grad)
-        else: 
+        # buildHtot is profiled internally (Htot_kinetic/Vloc/SO/NL); no wrapper
+        # timer here so the leaf sections partition the inner loop cleanly.
+        if not def_H:
+            H = self.buildHtot(kidx, preComp_SOmats_kidx, preComp_NLmats_kidx, requires_grad, precomp_Vloc=precomp_Vloc)
+        else:
             H = self.buildHtot_def_NEW(kidx, scale=def_scale, requires_grad=requires_grad)
 
-        if not requires_grad: 
+        if not requires_grad:
             H = H.detach()
-        end_time = time.time() if self.NNConfig['runtime_flag'] else None
-        print(f"Building Htot, elapsed time: {(end_time - start_time):.2f} seconds") if self.NNConfig['runtime_flag'] else None
 
-        start_time = time.time() if self.NNConfig['runtime_flag'] else None
         if not self.coupling:
-            energies = torch.linalg.eigvalsh(H)
-            energiesEV = energies * AUTOEV
+            # Number of lowest eigenvalues actually needed: every band index that
+            # the reorder below (bandOrderMatrix) can reference, at least nBands.
+            # For the default bandOrderMatrix = arange(nBands) this is just nBands.
+            # The partial eigensolver computes only this many; the full eigvalsh
+            # path ignores it.
+            need = max(nbands, int(self.system.bandOrderMatrix[kidx].max()) + 1)
+            if self.magBool and not self.SObool:
+                # Spin-polarized, no SOC: H is block-diagonal in spin, with the
+                # up block H[:nbv,:nbv] carrying V_up = V0 + b and the down block
+                # H[nbv:,nbv:] carrying V_down = V0 - b (there is no SO/NL term to
+                # couple the blocks). Diagonalize each spin channel SEPARATELY so
+                # that each channel's eigenvalues are sorted ascending WITHIN that
+                # channel. A single eigvalsh on the full 2*nbv matrix would merge
+                # and globally sort both channels together, which swaps band
+                # identity wherever an up band crosses a down band (the bug where
+                # BS_up[N] ends up equal to BS_down[N-1]).
+                nbv = self.basis.shape[0]
+                with PROF.time("diag"):
+                    if self.partial_eig:
+                        # Interleaving [up0,dn0,up1,dn1,...] and keeping the lowest
+                        # `need` entries needs the lowest ceil(need/2) from each
+                        # spin block.
+                        kblk = min((need + 1) // 2, nbv)
+                        e_up = partial_eigvalsh(H[:nbv, :nbv], kblk, driver=self.partial_eig_driver) * AUTOEV
+                        e_dn = partial_eigvalsh(H[nbv:, nbv:], kblk, driver=self.partial_eig_driver) * AUTOEV
+                    else:
+                        e_up = torch.linalg.eigvalsh(H[:nbv, :nbv]) * AUTOEV
+                        e_dn = torch.linalg.eigvalsh(H[nbv:, nbv:]) * AUTOEV
+                # Interleave the channels: [up0, dn0, up1, dn1, ...]. Even output
+                # columns are spin-up, odd columns are spin-down. This is the
+                # spin-RESOLVED convention (same as the SObool path): each spatial
+                # band appears once per spin channel. At the start of training
+                # b(q)=0, so e_up==e_dn and the spectrum is exactly the unpolarized
+                # spectrum with every band doubled, [e0,e0,e1,e1,...]. (The
+                # non-spin-polarized path returns each band ONCE, [e0,e1,e2,...];
+                # to compare the two, spin-double the unpolarized spectrum.)
+                energiesEV = torch.stack([e_up, e_dn], dim=1).reshape(-1)
+            else:
+                with PROF.time("diag"):
+                    if self.partial_eig:
+                        k = min(need, H.shape[0])
+                        energies = partial_eigvalsh(H, k, driver=self.partial_eig_driver)
+                    else:
+                        energies = torch.linalg.eigvalsh(H)
+                energiesEV = energies * AUTOEV
 
             # reorder the energies according to the manual input in self.system.bandOrderMatrix
-            energiesEV = energiesEV[self.system.bandOrderMatrix[kidx, :]]
+            with PROF.time("band_reorder"):
+                energiesEV = energiesEV[self.system.bandOrderMatrix[kidx, :]]
 
         else:
             # this will be slower than necessary, since torch seems to only support
@@ -1139,9 +1766,10 @@ class Hamiltonian:
             # diagonalization algorithms (e.g. the ?heevr driver).
 
             """
-            WARNING: This else clause hasn't been made compatible with band ordering!!! 
+            WARNING: This else clause hasn't been made compatible with band ordering!!!
             """
-            ens, vecs = torch.linalg.eigh(H)
+            with PROF.time("diag"):
+                ens, vecs = torch.linalg.eigh(H)
             energiesEV = ens * AUTOEV
             self.vb_vecs[kidx].append(vecs[:, self.idx_vb])
             self.cb_vecs[kidx].append(vecs[:, self.idx_cb])
@@ -1181,27 +1809,22 @@ class Hamiltonian:
             if verbosity >= 3:
                 print(f"kidx={kidx}, cb_vec[0:5]= {self.cb_vecs[kidx, :5]}")
 
-        if not self.SObool:
-            # 2-fold degeneracy for spin. Not sure why this is necessary, but
-            # it is included in Tommy's code...
-            energiesEV = energiesEV.repeat_interleave(2)
-            # dont need to interleave eigenvecs (if stored) since we only
-            # store the vb and cb anyways.
+        # No artificial spin-degeneracy doubling of the spectrum. When spinors are
+        # off, the local + non-local potential is identical in both spin channels,
+        # so the nbv x nbv Hamiltonian already contains every DISTINCT spatial band
+        # exactly once. We return those bands directly (the lowest nBands, selected
+        # by bandOrderMatrix), so that nBands counts distinct bands and the output
+        # matches reference band structures that list each band once (NOT spin-
+        # doubled). When spinors are on (SObool or magBool) the 2*nbv eigensolve
+        # already yields the full spin-resolved spectrum. In neither case do we pad.
+        #
+        # (Legacy behavior applied energiesEV.repeat_interleave(2) on the non-spinor
+        # path, padding the spectrum to a doubly-degenerate [e0,e0,e1,e1,...] form.
+        # That has been removed: it assumed spin-doubled reference data, whereas the
+        # reference band structures here list each band once.)
         eigVals[:] = energiesEV[:nbands]
-        end_time = time.time() if self.NNConfig['runtime_flag'] else None
-        print(f"eigvalsh and storing energies, elapsed time: {(end_time - start_time):.2f} seconds") if self.NNConfig['runtime_flag'] else None
 
-        '''
-        # Testing with random matrix
-        start_time = time.time() if self.NNConfig['runtime_flag'] else None
-        test_H = torch.randn(2000, 2000, dtype=torch.complex128)
-        eigenvalues = torch.linalg.eigvalsh(test_H)
-        end_time = time.time() if self.NNConfig['runtime_flag'] else None
-        total_time = end_time - start_time
-        print(f"Generating and diagonalizing a random 2000x2000 matrix. Time: {total_time:.2f} seconds") if self.NNConfig['runtime_flag'] else None
-        '''
-        
-        if requires_grad: 
+        if requires_grad:
             return eigVals
         else: 
             return eigVals.detach()
@@ -1218,14 +1841,20 @@ class Hamiltonian:
         '''
         Multiprocessing is not implemented due to the requirement to keep gradients.
         '''
-        
+
         nbands = self.system.nBands
         nkpt = self.system.getNKpts()
         bandStruct = torch.zeros([nkpt, nbands])
+        # Vloc is k-INDEPENDENT: build it ONCE (one model forward over the q-grid +
+        # one structure-factor pass) and reuse the SAME grad-carrying tensor for
+        # every k-point. The caller does a SINGLE backward over the whole band
+        # structure, so autograd correctly accumulates the model gradient through
+        # this shared subgraph. Previously buildVlocMat ran once per k-point.
+        precomp_Vloc = self.buildVlocMat()
         for kidx in range(nkpt):
-            eigValsAtK = self.calcEigValsAtK(kidx, cachedMats_info, requires_grad=True)
+            eigValsAtK = self.calcEigValsAtK(kidx, cachedMats_info, requires_grad=True, precomp_Vloc=precomp_Vloc)
             bandStruct[kidx,:] = eigValsAtK
-        
+
         return bandStruct
 
 
@@ -1245,27 +1874,72 @@ class Hamiltonian:
         else: # multiprocessing
             # print(f"The size of cachedMats_info is: {sys.getsizeof(cachedMats_info)/1024} KB")
             args_list = [(kidx, cachedMats_info, False) for kidx in range(nkpt)]
-            with mp.Pool(self.NNConfig['num_cores']) as pool:
+            # Pin each worker to its share of the node's lin.alg threads so the
+            # eigensolve is multi-threaded without num_cores*threads exceeding
+            # the budget (see utils.threads). Use a spawn context (not the default
+            # fork): the parent has a live OpenMP/MKL threadpool, and forking that
+            # state deadlocks. The training path spawns for the same reason.
+            blas_threads = self.NNConfig.get('blas_threads_per_worker', 1)
+            ctx = mp.get_context("spawn")
+            with ctx.Pool(self.NNConfig['num_cores'], initializer=pool_worker_init,
+                          initargs=(blas_threads,)) as pool:
                 eigValsList = pool.starmap(self.calcEigValsAtK, args_list)
             bandStruct = torch.stack(eigValsList)
         return bandStruct
 
 
-    def calcDefPots(self, cachedMats_info=None, requires_grad=True, verbosity=2): 
+    def calcDefPots(self, cachedMats_info=None, requires_grad=True, verbosity=2):
+        """Compute the deformation potential for every entry in the target file.
+
+        Consumes the table loaded by System.setExpDefPot (version='v2'), stored on
+        self.system as:
+            defPotInfo : (nEntries, 7) array, columns
+                         [kidx_VB, bidx_VB, kidx_CB, bidx_CB, latConst_ratio,
+                          defPot_gap, weight]   (band/k indices 0-based)
+            defPotSpin : (nEntries, 2) int array [spin_VB, spin_CB] (0=up, 1=down),
+                         or None when the input file had only 7 columns.
+
+        For each entry, the CB-VB gap is evaluated at the relaxed cell and at a cell
+        scaled by latConst_ratio, and the deformation potential is
+            (gap_org - gap_def)/2 * (1 + s^3)/(1 - s^3),  s = latConst_ratio.
+
+        Spin handling: in a spin-polarized run without SOC (magBool and not SObool)
+        the eigenvalues from calcEigValsAtK come back interleaved as
+        [up0, dn0, up1, dn1, ...], so band n of spin s lives at 2*n + s. The requested
+        band index is remapped to that layout using defPotSpin (defaulting to spin-up
+        when defPotSpin is None). In a spin-unpolarized run, or with SOC (where the
+        spinor spectrum already resolves spin), the band indices are used verbatim and
+        the spin columns have no effect.
+
+        Returns a 1-D tensor of deformation potentials, one per input row.
+        """
         defpot_tensors = []
-        
-        for defPot_entry in self.system.defPotInfo: 
+        defPotSpin = getattr(self.system, 'defPotSpin', None)  # per-entry [spin_VB, spin_CB] or None
+
+        for iEntry, defPot_entry in enumerate(self.system.defPotInfo):
             kidx_VB = int(defPot_entry[0])
             kidx_CB = int(defPot_entry[2])
+            bidx_VB = int(defPot_entry[1])
+            bidx_CB = int(defPot_entry[3])
             def_scale = defPot_entry[4]
+
+            # Spin-polarized (no SOC) eigenvalues are returned interleaved as
+            # [up0, dn0, up1, dn1, ...] by calcEigValsAtK, so band n of spin s
+            # lives at 2*n + s (s: 0=up, 1=down). Map the (band, spin) request onto
+            # that list. Without SOC-off spin polarization the indices are used as-is.
+            if self.magBool and not self.SObool:
+                sVB = int(defPotSpin[iEntry][0]) if defPotSpin is not None else 0
+                sCB = int(defPotSpin[iEntry][1]) if defPotSpin is not None else 0
+                bidx_VB = 2 * bidx_VB + sVB
+                bidx_CB = 2 * bidx_CB + sCB
 
             eigValsAtVB = self.calcEigValsAtK(kidx_VB, cachedMats_info, requires_grad=requires_grad, verbosity=verbosity)
             eigValsAtVB_def = self.calcEigValsAtK(kidx_VB, cachedMats_info, requires_grad=requires_grad, def_H=True, def_scale=def_scale, verbosity=verbosity)
             eigValsAtCB = self.calcEigValsAtK(kidx_CB, cachedMats_info, requires_grad=requires_grad, verbosity=verbosity)
             eigValsAtCB_def = self.calcEigValsAtK(kidx_CB, cachedMats_info, requires_grad=requires_grad, def_H=True, def_scale=def_scale, verbosity=verbosity)
 
-            gap_org = eigValsAtCB[int(defPot_entry[3])] - eigValsAtVB[int(defPot_entry[1])]
-            gap_def = eigValsAtCB_def[int(defPot_entry[3])] - eigValsAtVB_def[int(defPot_entry[1])]
+            gap_org = eigValsAtCB[bidx_CB] - eigValsAtVB[bidx_VB]
+            gap_def = eigValsAtCB_def[bidx_CB] - eigValsAtVB_def[bidx_VB]
             defpot = (gap_org - gap_def) / 2 * (1+def_scale**3) / (1-def_scale**3)
             defpot_tensors.append(defpot)
 
@@ -1365,12 +2039,17 @@ class Hamiltonian:
                 for id3 in range(3):
                     SOmats[id1,id2,id3] = np.zeros([2*nbv, 2*nbv], dtype=np.complex128)
 
+        # The NL coupling derivative matrices match the Hamiltonian dimension:
+        # 2*nbv with spinors, nbv otherwise (block-diagonal, identical in both
+        # spin blocks). The SO matrices above are only consumed when self.SObool,
+        # which implies spinors, so they stay 2*nbv.
+        ndim_nl = 2*nbv if self.spinor else nbv
         NLmats = np.empty([nqp, self.system.getNAtoms(), 3, 2], dtype=object)
         for id1 in range(nqp):
             for id2 in range(self.system.getNAtoms()):
                 for id3 in range(3):
                     for id4 in range(2):
-                        NLmats[id1,id2,id3, id4] = np.zeros([2*nbv, 2*nbv], dtype=np.complex128)
+                        NLmats[id1,id2,id3, id4] = np.zeros([ndim_nl, ndim_nl], dtype=np.complex128)
 
         for qidx in range(nqp):
             print(f"\tinitializing coupling SO + NL: qpt {qidx+1}/{nqp}")
@@ -1448,17 +2127,19 @@ class Hamiltonian:
 
 
                     # build NL matrix. It has the same deriv factor as SOC part.
-                    # this potential is block diagonal on spin.
-                    # It doesn't have the global factor of -i in front, like SOC does.
+                    # this potential is block diagonal on spin AND identical in
+                    # both spin blocks. It doesn't have the global factor of -i in
+                    # front, like SOC does.
                     # up up, 1st integral
                     common = SOprefactor * derivFact * structFact * gdot
                     NLmats[qidx, alpha, gamma, 0][:nbv, :nbv] = isum2 * common
                     # 2nd integral
                     NLmats[qidx, alpha, gamma, 1][:nbv, :nbv] = isum3 * common
 
-                    # dn dn
-                    NLmats[qidx, alpha, gamma, 0][nbv:, nbv:] = isum2 * common
-                    NLmats[qidx, alpha, gamma, 1][nbv:, nbv:] = isum3 * common
+                    if self.spinor:
+                        # dn dn (only present when the Hamiltonian is a spinor)
+                        NLmats[qidx, alpha, gamma, 0][nbv:, nbv:] = isum2 * common
+                        NLmats[qidx, alpha, gamma, 1][nbv:, nbv:] = isum3 * common
 
 
         return SOmats, NLmats
@@ -1503,25 +2184,51 @@ class Hamiltonian:
         q = torch.norm(gqDiff, dim=2).view(-1,1)
 
         if self.NNConfig["local_env_corr"]:
-            # Precompute the necessary chain rule elements for DeltaV derivative coupling
-            dv_lsd_dR_all = []
+            # ----------------------------------------------------------------- #
+            # LSD (environment-dependent) contribution to dV/dR.
+            #
+            # The local correction Delta v_beta depends on atom beta's descriptor
+            # N_beta, which in turn depends on the positions of EVERY atom within
+            # beta's receptive field. So on top of the usual structure-factor
+            # derivative (nonzero only for beta == alpha, and carrying the
+            # +i*Q_gamma prefactor) there is a chain-rule term summed over ALL
+            # beta and WITHOUT that prefactor:
+            #
+            #   dV^lsd/dR_{alpha,gamma} = (1/Omega) sum_beta e^{i Q.tau_beta}
+            #        sum_a  (d Delta v_beta / d N_{beta,a}) (d N_{beta,a}/dR_{alpha,gamma})
+            #
+            #   * d Delta v_beta / d N_beta   -> from the LSD net   (compute_dV_dn)
+            #   * d N_{beta,a} / d R_{alpha,gamma} -> descriptor Jacobian
+            #                                        (self.system.dN_dR)
+            #
+            # Precompute, once per beta (independent of the derivative atom alpha):
+            #   structFactBeta[beta] : (nbv, nbv)  (1/Omega) e^{i Q.tau_beta}
+            #   dVdN_beta[beta]      : (nbv*nbv, n_descr)  d Delta v_beta(Q)/dN_beta
+            #   typeIdx_beta[beta]   : (atomType, local index within that type)
+            # The dN_dR gather (which needs alpha, gamma) is done in the loop below.
+            if getattr(self.system, "dN_dR", None) is None:
+                self.system.compute_descriptor_gradients(
+                    backend=self.NNConfig.get("descriptor_backend", "mace"))
+
             structFactBeta = []
+            dVdN_beta      = []
+            typeIdx_beta   = []
             for beta in range(self.system.getNAtoms()):
                 gqDiffDotBeta = torch.sum(gqDiff * self.system.atomPos[beta], axis=2)
-                tmpStructFact = (1.0 / self.system.getCellVolume()) * (torch.cos(gqDiffDotBeta) + 1j * torch.sin(gqDiffDotBeta))
-                structFactBeta.append(tmpStructFact)
+                structFactBeta.append((1.0 / self.system.getCellVolume())
+                                      * (torch.cos(gqDiffDotBeta) + 1j * torch.sin(gqDiffDotBeta)))
 
                 LSD_atomType = self.system.atomTypes[beta]
                 indx_beta    = torch.where(self.system.atom_indices[LSD_atomType] == beta)[0].squeeze(0).item()
                 N_beta       = self.system.env_descriptors[LSD_atomType][indx_beta].unsqueeze(0)  # (1, n_descr)
 
-                dv_lsd_dR = self.compute_dv_lsd_dR(LSD_atomType, N_beta, q, self.system.atomPos)
-                dv_lsd_dR_all.append(dv_lsd_dR)
+                dVdN_beta.append(self.compute_dV_dn(LSD_atomType, N_beta, q))    # (nbv*nbv, n_descr)
+                typeIdx_beta.append((LSD_atomType, indx_beta))
 
         for alpha, gamma in atomgammaidxs:
             atomType = self.system.atomTypes[alpha]
 
-            if self.SObool:
+            if self.spinor:
                 dV = torch.zeros([2*nbv, 2*nbv], dtype=torch.complex128)
             else:
                 dV = torch.zeros([nbv, nbv], dtype=torch.complex128)
@@ -1560,67 +2267,49 @@ class Hamiltonian:
             atomFF.to(torch.complex128)
             atomFF = structFact * atomFF
 
-            atomFF_LSD = torch.zeros_like(atomFF)
+            # --- Term 1: structure-factor derivative (carries the +i*Q_gamma
+            # prefactor). This is v0 of atom alpha plus, when the LSD correction is
+            # on, the LSD form factor of the derivative atom alpha itself. Only
+            # beta == alpha contributes here because only tau_alpha carries R_alpha.
+            atomFF_term1 = atomFF                                    # (nbv, nbv) = structFact_alpha * v0
             if self.NNConfig["local_env_corr"]:
-                descriptors = self.system.env_descriptors[atomType]
-                indx_alpha = torch.where(self.system.atom_indices[atomType] == alpha)[0].squeeze(0)
-                N_alpha = descriptors[indx_alpha, :]
-                
-                N_alphas = N_alpha.repeat(q.shape[0], 1)
-                
-                x_input = torch.cat([N_alphas, q], dim=1)
-                
-                delta_v_alpha = self.LSDmodels[atomType](x_input).view(nbv, nbv)
+                descriptors   = self.system.env_descriptors[atomType]
+                indx_alpha    = torch.where(self.system.atom_indices[atomType] == alpha)[0].squeeze(0)
+                if self._lsd_is_rspace():
+                    # r-net: FT Delta v(r) -> Delta v(q), same path as buildVlocMat
+                    delta_v_alpha = self._lsd_qspace_formfactor(atomType, descriptors[indx_alpha, :], q).view(nbv, nbv)
+                else:
+                    N_alpha       = descriptors[indx_alpha, :].repeat(q.shape[0], 1)
+                    x_input       = torch.cat([N_alpha, q], dim=1)
+                    delta_v_alpha = self.LSDmodels[atomType](x_input).view(nbv, nbv)
+                atomFF_term1  = atomFF_term1 + structFact * delta_v_alpha
 
-                atomFF_LSD += structFact * delta_v_alpha
+            dV_loc = prefactor * atomFF_term1
 
-                # --- Chain rule term ∂v/∂N * ∂N/∂R ---
+            # --- Term 2: descriptor chain rule (NO prefactor). Sum over every atom
+            # beta whose descriptor N_beta moves when the derivative atom alpha is
+            # displaced along gamma:
+            #   sum_beta structFactBeta[beta] * ( sum_a dDeltav_beta/dN_{beta,a}
+            #                                            * dN_{beta,a}/dR_{alpha,gamma} )
+            if self.NNConfig["local_env_corr"]:
                 for beta in range(self.system.getNAtoms()):
-                    atomFF_LSD += structFactBeta[beta] * dv_lsd_dR_all[beta][gamma]
-                    # Now we loop over all atoms... beta? Sorry, this notation is SUPER confusing.
-                    # In the mathematical documentation, we represent the local potential
-                    # V_loc(r) = \sum_\alpha v_\alpha(r). Alpha is an arbitrary atom index.
-                    # When we take a derivative, we take the derivative with respect to 
-                    # # a specific atom, \mu.
-                    # dV^loc(r)/dR_\mu = \sum_\alpha dv_\alpha(r)/dR_\mu. 
-                    # This derivative is only nonzero if \alpha = \mu, so we got used to writing
-                    # dV^loc(r)/dR_\alpha = dv_\alpha(r)/dR_\alpha. 
-                    # This is kind of sloppy notation. We should have written 
-                    # dV_loc(r)/dR_\mu = dv_\mu(r)/dR_\mu. 
-                    # Now we're getting kicked for it. In truth, the index "alpha" in this loop 
-                    # should be called "mu" because it is indexing the derivative atom R_\mu!
-                    # It never mattered before because we only ever needed one index anyway.
-                    # However, for the LSD potential
-                    # dV^lsd/dR_\mu = \sum_\alpha dv^lsd_\alpha(r)/dR_\mu
-                    # is NOT, I repeat, NOT just dV^lsd/dR_\mu = dv^lsd_\mu(r)/dR_\mu !
-                    # The LSD potential is pairwise, not independent, so there are contributions from
-                    # atoms other than \mu to its derivative. This "mu" vs. "alpha" distinction becomes important.
-                    # For legacy reasons, I will not change the above loop variable to "mu", even though
-                    # it is indexing over the derivative variable. I will leave it as alpha.
-                    # I will call the true "alpha" term "beta" because alpha was already taken)
-                    # i.e. \mu -> \alpha and \alpha -> \beta
-                    # Basically, the code can be understood by thinking about the derivative as
-                    # dV^lsd/dR_\alpha = \sum_\beta dv^lsd_\beta(r)/dR_\alpha
-                    # Now, for the LSD derivative, we need the chain rule term. In our new notation 
-                    # dv^lsd_\beta/dN_\beta \cdot dN_\beta/dR_\alpha.
-                    
-                    # This line is implementing the lookup for element
-                    # dN_\alpha/dR_{\mu\gamma}
-                    # But in out weird legacy indexing where \mu -> \alpha and \alpha -> \beta
-                    # dN_\beta/dR_{\alpha\gamma}
-                    # dN_dR = self.system.dG2_dR[beta, alpha, gamma]
-                    # if abs(dN_dR) < 1e-14:
-                    #     continue # skip atoms with zero contribution
-                    
-                    # Compute form factor term
-                    atomFF_LSD += structFactBeta[beta] * dv_lsd_dR_all[beta][gamma]
+                    tBeta, idxBeta = typeIdx_beta[beta]
+                    jac = self.system.dN_dR[tBeta][idxBeta, :, alpha, gamma]     # (n_descr,)
+                    if not torch.any(jac):
+                        continue                     # beta outside alpha's receptive field -> no contribution
+                    # (nbv*nbv, n_descr) @ (n_descr,) -> (nbv*nbv,) = dDeltav_beta(Q)/dR_{alpha,gamma}
+                    dDeltav_beta = (dVdN_beta[beta] @ jac.to(dVdN_beta[beta].dtype)).view(nbv, nbv)
+                    dV_loc = dV_loc + structFactBeta[beta] * dDeltav_beta
 
-            dV[:nbv, :nbv] = prefactor * (atomFF + atomFF_LSD)
+            dV[:nbv, :nbv] = dV_loc
+
+            if self.spinor:
+                # local potential is spin-diagonal --> block diagonal. The down
+                # block carries the same local derivative as the up block (no spin
+                # splitting in the local coupling derivative here).
+                dV[nbv:, nbv:] = dV_loc
 
             if self.SObool:
-                # local potential has delta function on spin --> block diagonal
-                dV[nbv:, nbv:] = prefactor * (atomFF + atomFF_LSD)
-
                 # SOC part
                 if isinstance(self.SOmats_couple[qidx, alpha, gamma], torch.Tensor):
                     tmp = self.SOmats_couple[qidx, alpha, gamma]
@@ -1628,9 +2317,9 @@ class Hamiltonian:
                     tmp = torch.tensor(self.SOmats_couple[qidx, alpha, gamma])
 
                 dV = dV + tmp * self.PPparams[self.system.atomTypes[alpha]][5]
-            
 
-                # NL part
+            if self.NLbool and self.checknl:
+                # NL part (independent of spin-orbit)
                 if isinstance(self.NLmats_couple[qidx,alpha,gamma,0], torch.Tensor):
                     tmp1 = self.NLmats_couple[qidx,alpha,gamma,0]
                 else:
@@ -1642,43 +2331,41 @@ class Hamiltonian:
 
                 dV = (dV + tmp1 * self.PPparams[self.system.atomTypes[alpha]][6]
                                 + tmp2 * self.PPparams[self.system.atomTypes[alpha]][7] )
-                
+
             ret_dict[(alpha,gamma)] = dV
         
         return ret_dict
 
     def compute_dV_dn(self, atomType, N_alpha, qvals):
         """
-        Computes ∂v_lsd(q, N) / ∂N for each q point and each descriptor.
+        Per-q gradient of the LSD form factor w.r.t. the descriptor:
+            dV_dn[m, a] = d Delta v_lsd(q_m, N) / d N_a .
 
         Parameters
         ----------
         atomType : str
         N_alpha  : (1, n_descr) tensor — descriptor vector for this atom
-        qvals    : (nbv*nbv, 1) tensor — q grid
+        qvals    : (M, 1) tensor — q grid (M = nbv*nbv)
 
         Returns
         -------
-        dV_dn : (nbv*nbv, n_descr) tensor — gradient of network output w.r.t each descriptor
-        """
-        q = qvals.clone().detach().requires_grad_(True)   # (nbv*nbv, 1) — no grad needed on q
-        N = N_alpha.detach().requires_grad_(True)         # (1, n_descr) — leaf, grad w.r.t. this
-        N_rep = N.expand(q.shape[0], -1)                  # (nbv*nbv, n_descr)
-        print(f"N.requires_grad   = {N.requires_grad} {N.grad_fn}")
-        print(f"N_rep.requires_grad = {N_rep.requires_grad} {N.grad_fn}")
-        x_input = torch.cat([N_rep, q], dim=1)            # (nbv*nbv, n_descr + 1)
-        print(f"x_input.requires_grad = {x_input.requires_grad} {x_input.grad_fn}")
-        v = self.LSDmodels[atomType](x_input)             # (nbv*nbv, 1)
-        print(f"v.requires_grad   = {v.requires_grad} {v.grad_fn}")
-        dV_dn = torch.autograd.grad(
-            outputs      = v,                        # scalar
-            inputs       = N,
-            grad_outputs = torch.ones_like(v),
-            create_graph = False,
-            retain_graph = False
-        )[0]                                               # (1, n_descr)
+        dV_dn : (M, n_descr) tensor — row m is d Delta v(q_m)/dN.
 
-        return dV_dn                            # (n_descr,)
+        Efficiency: each q sample gets its OWN copy of N (N_rep, a leaf of shape
+        (M, n_descr) requiring grad). Because the network output v[m] depends only
+        on N_rep[m, :] (and q_m), grad(v.sum(), N_rep) yields exactly the per-sample
+        Jacobian rows in a SINGLE backward pass (no loop over the M matrix
+        elements, and no spurious sum over q that the previous version returned).
+        """
+        q     = qvals.detach()                                             # (M, 1)
+        if self._lsd_is_rspace():
+            # r-net: d Delta v(q)/dN via FT of the per-r descriptor Jacobian.
+            return self._lsd_dVdn_rspace(atomType, N_alpha, q)
+        N_rep = N_alpha.detach().expand(q.shape[0], -1).clone().requires_grad_(True)  # (M, n_descr)
+        x     = torch.cat([N_rep, q], dim=1)                              # (M, n_descr + 1)
+        v     = self.LSDmodels[atomType](x)                              # (M, 1)
+        dV_dn = torch.autograd.grad(v.sum(), N_rep, create_graph=False)[0]  # (M, n_descr)
+        return dV_dn
 
     def calcCouplings(self, qlist=None, atomgammaidxs=None, symm_equiv=None):
         """
@@ -1870,6 +2557,7 @@ class Hamiltonian:
         select_atomidx=None,
         select_gamma=None,
         base_vals=None,
+        recompute_descriptors=False,
     ):
         """
         Compute diagonal e-ph couplings using one-sided finite differences at Gamma (q=0).
@@ -1896,6 +2584,14 @@ class Hamiltonian:
           - select_atomidx: iterable of atom indices (or a single int) to include.
           - select_gamma: iterable of Cartesian directions (0,1,2) (or a single int).
           - base_vals: precomputed eigenvalues at Gamma (Hartree) to reuse.
+          - recompute_descriptors: when True (and local_env_corr is on), recompute
+            the environment descriptors on EACH displaced geometry before rebuilding
+            the Hamiltonian. This makes the finite difference capture the full LSD
+            dV/dR -- including the descriptor chain-rule term dDeltav/dN * dN/dR --
+            and is the ground-truth check for the analytic calcCouplings()/
+            buildCouplingMats() LSD path. Left False by default so the legacy
+            behavior (descriptors frozen at the base geometry, i.e. structure-factor
+            term only) is unchanged.
         """
         if not isinstance(self.system.idxVB, int):
             raise ValueError("need to specify vb index for diagonal coupling")
@@ -1958,8 +2654,10 @@ class Hamiltonian:
             print("Coupling units: eV/Bohr")
             print(f"delta (Bohr): {delta}, gap kidx: {kidx_gap}, Gamma qidx: {qidx_gamma}")
             print(f"Inputs of idxVB: {self.system.idxVB}, idxCB: {self.system.idxCB}")
-            if not self.SObool: 
-                print(f"True idxVB (without 2x interleaving): {int((self.system.idxVB-1)/2)}, idxCB: {int(self.system.idxCB/2)}")
+            # idxVB/idxCB index the raw (eigvalsh-sorted) eigenvalues directly.
+            # There is no artificial 2x spin-interleaving to undo: the spectrum is
+            # never doubled (spinors off -> distinct bands; spinors on -> the 2*nbv
+            # eigensolve gives the spin-resolved bands directly).
             print(f"VB degenerate indices: {vb_degen}. Energies ({unit_label}): " + ", ".join([f"{base_vals_out[i].item():.5e}" for i in vb_degen]))
             print(f"CB degenerate indices: {cb_degen}. Energies ({unit_label}): " + ", ".join([f"{base_vals_out[i].item():.5e}" for i in cb_degen]))
             print(f"Gap k-point (Bohr^-1): {self.system.kpts[kidx_gap]}")
@@ -1991,6 +2689,17 @@ class Hamiltonian:
                 if debug:
                     print("Displaced atom position +delta (Bohr): " + f"{system_plus.atomPos[atomidx]}")
 
+                if recompute_descriptors and self.NNConfig.get("local_env_corr", False):
+                    # Rebuild N(R) at the displaced geometry so the FD sees the full
+                    # LSD dV/dR (structure-factor term + descriptor chain rule).
+                    # copy.copy is shallow, so detach these from the base system's
+                    # objects before overwriting them on the displaced copy.
+                    system_plus.env_descriptors = None
+                    system_plus.atom_indices    = None
+                    system_plus.dN_dR           = None
+                    system_plus.compute_descriptors(
+                        backend=self.NNConfig.get("descriptor_backend", "mace"))
+
                 ham_plus = Hamiltonian(
                     system_plus,
                     self.PPparams,
@@ -1999,6 +2708,7 @@ class Hamiltonian:
                     NNConfig=self.NNConfig,
                     iSystem=self.iSystem,
                     SObool=self.SObool,
+                    NLbool=self.NLbool,
                     cacheSO=self.cacheSO,
                     NN_locbool=self.NN_locbool,
                     model=self.model,
@@ -2025,31 +2735,6 @@ class Hamiltonian:
 
         return ret_dict
 
-    def compute_dv_lsd_dR(self, atomType, N_alpha, qvals, atomPos):
-        """
-        Computes ∂v_lsd(q, N_alpha) / ∂N_alpha
-        N_alpha: scalar (float)
-        qvals: (nbv*nbv, 1) tensor
-        Returns (nbv, nbv) tensor
-        """
-        
-        q = qvals.clone().detach().requires_grad_(True)
-        N = N_alpha.repeat(q.shape[0], 1)
-        print(f"q {q.shape}")
-        print(f"N {N.shape}")
-        x_input = torch.cat([N, q], dim=1)
-        v = self.LSDmodels[atomType](x_input)
-        
-        dv_dR = torch.autograd.grad(
-            outputs=v,
-            inputs=atomPos,
-            grad_outputs=torch.ones_like(v),
-            create_graph=True
-        )[0]
-        print(f"dv_dR {dv_dR.shape}\n{dv_dR}")
-        nbv = self.basis.shape[0]
-        return dv_dR.view(nbv, nbv)
-    
     def _bessel1(self, x, x1):
         # sin(x)/(x^2) - cos(x)/x = sin(x) * x1^2 - cos(x) * x1
         return np.sin(x) * x1**2 - np.cos(x) * x1
@@ -2228,6 +2913,13 @@ class Hamiltonian:
         """
         self.LSDmodels = {k: v for k, v in newmodels.items()}
 
+    def set_spinModel(self, newmodel):
+        """
+        Use this to set the current spin-field model (the learned b(q) that
+        splits the up/down local potentials when tot_magnetization != 0).
+        """
+        self.spinModel = newmodel
+
     def get_PPparams(self):
         return copy.deepcopy(self.PPparams)
     
@@ -2251,7 +2943,216 @@ class Hamiltonian:
         self.system.LSDparams = newparams
 
 
-def initAndCacheHams(systemsList, NNConfig, PPparams, atomPPOrder, device, model=None, LSDmodels=None):
+def _parse_shm_pid(name):
+    """
+    Parse the owning PID out of a tagged shared-memory segment name of the form
+    SOmats_{pid}_{uuidhex}_{iSys}_{kidx} (or the NLmats_ analogue). Returns the
+    PID as an int, or None if the name carries no recognizable per-job tag, e.g.
+    a legacy untagged name SOmats_{iSys}_{kidx}. The tag is recognized by its
+    32-character uuid4 hex field, which distinguishes it from the small integer
+    indices of the legacy scheme.
+    """
+    for prefix in ("SOmats_", "NLmats_"):
+        if name.startswith(prefix):
+            parts = name[len(prefix):].split("_")
+            # tagged layout: pid, 32-char uuid hex, iSys, kidx
+            if (len(parts) >= 4 and len(parts[1]) == 32
+                    and all(c in "0123456789abcdef" for c in parts[1])):
+                try:
+                    return int(parts[0])
+                except ValueError:
+                    return None
+            return None
+    return None
+
+
+def _pid_is_running(pid):
+    """Return True if a process with this PID currently exists."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # The process exists but is owned by someone else (shouldn't happen for
+        # our own segments); treat it as alive so we never disturb it.
+        return True
+    return True
+
+
+def sweep_stale_shared_memory(max_age_hours=6.0):
+    """
+    Remove orphaned SOmats_/NLmats_ POSIX shared-memory segments left behind by
+    crashed jobs. Only the current user's segments are touched. For tagged names
+    the owning PID is parsed out of the name and the segment is removed only when
+    that PID is no longer running, so segments belonging to other live jobs are
+    never disturbed. Legacy untagged names (which carry no PID) fall back to an
+    age-based cutoff of max_age_hours.
+    """
+    shm_dir = "/dev/shm"
+    if not os.path.isdir(shm_dir):
+        return
+    try:
+        my_uid = os.getuid()
+    except AttributeError:
+        # Non-POSIX platform; nothing to sweep.
+        return
+
+    now = time.time()
+    max_age_sec = max_age_hours * 3600.0
+    removed = 0
+    for entry in os.listdir(shm_dir):
+        if not (entry.startswith("SOmats_") or entry.startswith("NLmats_")):
+            continue
+        path = os.path.join(shm_dir, entry)
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            continue
+        # Only touch this user's own segments.
+        if st.st_uid != my_uid:
+            continue
+
+        pid = _parse_shm_pid(entry)
+        if pid is not None:
+            # Tagged name: remove only if the owning job is gone.
+            stale = not _pid_is_running(pid)
+        else:
+            # Legacy untagged name: fall back to an age-based cutoff.
+            stale = (now - st.st_mtime) > max_age_sec
+
+        if not stale:
+            continue
+        try:
+            shm = shared_memory.SharedMemory(name=entry)
+            shm.close()
+            shm.unlink()
+            removed += 1
+        except FileNotFoundError:
+            pass
+        except Exception:
+            # Best-effort: fall back to removing the backing file directly.
+            try:
+                os.unlink(path)
+                removed += 1
+            except OSError:
+                pass
+
+    if removed:
+        print(f"sweep_stale_shared_memory: removed {removed} orphaned SO/NL shared-memory segment(s).")
+
+
+def sweep_stale_mat_cache(cache_dir):
+    """
+    Remove orphaned disk-cache .npy files (SOmats_/NLmats_ written by the low_mem
+    disk cache) left behind by crashed jobs. The owning PID is parsed out of the
+    tagged filename and the file is removed only when that PID is no longer
+    running, so files belonging to other live jobs sharing this directory are
+    never disturbed. Matches the per-job-tag policy of sweep_stale_shared_memory.
+    """
+    if not os.path.isdir(cache_dir):
+        return
+    removed = 0
+    for entry in os.listdir(cache_dir):
+        if not (entry.startswith("SOmats_") or entry.startswith("NLmats_")) or not entry.endswith(".npy"):
+            continue
+        pid = _parse_shm_pid(entry)            # also works on the .npy-suffixed name
+        if pid is None or _pid_is_running(pid):
+            continue                            # untagged or owned by a live job; leave it
+        try:
+            os.unlink(os.path.join(cache_dir, entry))
+            removed += 1
+        except OSError:
+            pass
+    if removed:
+        print(f"sweep_stale_mat_cache: removed {removed} orphaned SO/NL disk-cache file(s) from ./{cache_dir}/.")
+
+
+def _shm_free_bytes(path="/dev/shm"):
+    """Free bytes on the tmpfs that backs POSIX shared memory. tmpfs has a hard
+    nominal size cap (usually ~50% of RAM); writing past it page-faults with
+    SIGBUS, not ENOSPC on the create()."""
+    try:
+        st = os.statvfs(path)
+        return st.f_bavail * st.f_frsize
+    except OSError:
+        return None
+
+
+def _mem_available_bytes():
+    """Physical RAM the kernel thinks is allocatable right now (MemAvailable).
+    tmpfs pages are RAM-backed, so a shared-memory cache that fits the tmpfs
+    nominal cap can still SIGBUS if the node is actually out of free RAM."""
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024  # kB -> bytes
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def preflight_shm_capacity(nMatGroups, nbv, nkpt, spinor, need_SO, need_NL,
+                           itemsize, shm_path="/dev/shm", headroom=0.95):
+    """Fail LOUD and EARLY when the SO/NL shared-memory caches won't fit.
+
+    The caches are built by zero-filling mmap'd POSIX shared-memory segments
+    (ham.initAndCacheHams -> _alloc_shm). If the total exceeds the /dev/shm
+    tmpfs size cap, or exceeds free physical RAM, the page-fault during the
+    zero-fill is delivered as SIGBUS ("Bus error"), which CANNOT be caught as a
+    Python exception -- the process just dies with no traceback. This preflight
+    turns that silent crash into an actionable RuntimeError BEFORE any segment
+    is allocated. Only meaningful for the shared-memory path (not low_mem /
+    disk_cache, which streams one k-point at a time to disk).
+
+    Returns the total byte footprint (for logging); raises RuntimeError if it
+    will not fit within `headroom` of the smaller of (tmpfs free, RAM avail).
+    """
+    ndim_SO = 2 * nbv
+    ndim_NL = 2 * nbv if spinor else nbv
+    so_bytes = nMatGroups * ndim_SO * ndim_SO * itemsize if need_SO else 0
+    nl_bytes = nMatGroups * 2 * ndim_NL * ndim_NL * itemsize if need_NL else 0
+    total = nkpt * (so_bytes + nl_bytes)
+
+    GiB = 1024 ** 3
+    shm_free = _shm_free_bytes(shm_path)
+    ram_avail = _mem_available_bytes()
+    # The binding limit is whichever is smaller (and known).
+    limits = [v for v in (shm_free, ram_avail) if v is not None]
+    budget = min(limits) if limits else None
+
+    def _g(x):
+        return "unknown" if x is None else f"{x / GiB:.1f} GiB"
+
+    print(f"[shm preflight] SO/NL cache footprint = {_g(total)} "
+          f"(SO {_g(nkpt * so_bytes)} + NL {_g(nkpt * nl_bytes)}) "
+          f"over {nkpt} k-points, nMatGroups={nMatGroups}, nbv={nbv}; "
+          f"/dev/shm free = {_g(shm_free)}, RAM available = {_g(ram_avail)}",
+          flush=True)
+
+    if budget is not None and total > headroom * budget:
+        bottleneck = "/dev/shm tmpfs" if (shm_free is not None and shm_free <= (ram_avail if ram_avail is not None else float("inf"))) else "physical RAM"
+        raise RuntimeError(
+            "SO/NL shared-memory cache will not fit -- aborting before the "
+            "allocation SIGBUSes (an uncatchable 'Bus error').\n"
+            f"  need   : {_g(total)}  (SO {_g(nkpt * so_bytes)} + NL {_g(nkpt * nl_bytes)})\n"
+            f"  budget : {_g(budget)}  (binding limit: {bottleneck}; "
+            f"/dev/shm free {_g(shm_free)}, RAM avail {_g(ram_avail)})\n"
+            f"  basis  : nbv={nbv}, nMatGroups={nMatGroups}, nkpt={nkpt}, spinor={spinor}\n"
+            "Remedies:\n"
+            "  * set  low_mem = 1  in NN_config.par  -> streams SO/NL to disk "
+            "(./mat_cache/) one k-point at a time instead of holding them in "
+            "shared memory (slower per-k read, but O(1) RAM).\n"
+            "  * reduce maxKE (shrinks nbv, the dominant quadratic factor), or\n"
+            "  * reduce the number of k-points, or\n"
+            "  * clear stale /dev/shm segments from crashed jobs "
+            "(ls /dev/shm | grep -E 'SOmats|NLmats'), or\n"
+            "  * run on a larger-memory node / request the whole node."
+        )
+    return total
+
+
+def initAndCacheHams(systemsList, NNConfig, PPparams, atomPPOrder, device, model=None, LSDmodels=None, spinModel=None):
     """
     Initialize the ham class for each BulkSystem. 
     dummy_ham is used to initialize and store the cached SOmats and NLmats in dict cachedMats. 
@@ -2260,6 +3161,22 @@ def initAndCacheHams(systemsList, NNConfig, PPparams, atomPPOrder, device, model
     Then remove dummy_ham, and any intermediate variables
     """
     print("\nInitializing the ham class for each BulkSystem. Cache-ing the SOmats, NLmats, and putting them into shared memeory. ")
+
+    # Clean up shared-memory segments orphaned by crashed jobs before we create
+    # our own. Only this user's segments are touched; tagged segments owned by a
+    # still-running job are left alone (see sweep_stale_shared_memory).
+    sweep_stale_shared_memory()
+    # Same dead-PID sweep for the low_mem disk cache, so .npy files from crashed
+    # jobs in this working directory don't accumulate run after run.
+    if bool(NNConfig.get('low_mem', False)):
+        sweep_stale_mat_cache(NNConfig.get('mat_cache_dir', 'mat_cache'))
+
+    # Unique per-job tag embedded in every shared-memory segment name so that
+    # segments leaked by a crashed job can never collide with this job's (the
+    # /dev/shm namespace is global per user). The PID prefix lets a later sweep
+    # tell whether the owning job is still alive.
+    shm_tag = f"{os.getpid()}_{uuid.uuid4().hex}"
+
     hams = []
     cachedMats_info = {}
     shm_dict_SO = {}
@@ -2267,64 +3184,131 @@ def initAndCacheHams(systemsList, NNConfig, PPparams, atomPPOrder, device, model
     for iSys, sys in enumerate(systemsList):
         start_time = time.time()
 
-        # Here I separate: 
-        # 1. SObool = False --> Just initialize ham. No storage / moving is needed. 
-        # 2. SObool = True, no parallel --> Initialize ham with cache. No storage / moving is needed.
-        # 3. SObool = True, yes parallel --> Do the complicated storage / moving. 
-        if not NNConfig['SObool']: 
-            ham = Hamiltonian(sys, PPparams, atomPPOrder, device, NNConfig=NNConfig, iSystem=iSys, SObool=NNConfig['SObool'], cacheSO=NNConfig['cacheSO'], LSDmodels=LSDmodels, coupling=sys.fit_eph)
+        # The SO and NL potentials are both cached as precomputed matrices, and
+        # caching/sharing is needed whenever EITHER spin-orbit (SObool) or the
+        # non-local potential (NLbool) is active. NLbool defaults to SObool when
+        # absent, preserving the legacy behavior.
+        SObool = NNConfig['SObool']
+        NLbool = NNConfig.get('NLbool', NNConfig['SObool'])
+        cacheNeeded = SObool or NLbool
+
+        # Here I separate:
+        # 1. Neither SO nor NL --> Just initialize ham. No storage / moving is needed.
+        # 2. SO and/or NL, no parallel --> Initialize ham with cache. No storage / moving is needed.
+        # 3. SO and/or NL, yes parallel --> Do the complicated storage / moving.
+        if not cacheNeeded:
+            ham = Hamiltonian(sys, PPparams, atomPPOrder, device, NNConfig=NNConfig, iSystem=iSys, SObool=SObool, NLbool=NLbool, cacheSO=NNConfig['cacheSO'], LSDmodels=LSDmodels, spinModel=spinModel, coupling=sys.fit_eph)
             cachedMats_info = None
             shm_dict_SO = None
             shm_dict_NL = None
-        elif (NNConfig['SObool']) and (NNConfig['num_cores']==0):
-            print(f"num_cores set to {NNConfig['num_cores']}. Initializing Hamiltonian without caching SO mats.") 
-            ham = Hamiltonian(sys, PPparams, atomPPOrder, device, NNConfig=NNConfig, iSystem=iSys, SObool=NNConfig['SObool'], cacheSO=NNConfig['cacheSO'], LSDmodels=LSDmodels, coupling=sys.fit_eph)
+        elif cacheNeeded and (NNConfig['num_cores']==0):
+            print(f"num_cores set to {NNConfig['num_cores']}. Initializing Hamiltonian by caching SO/NL mats in the ham class (no shared memory).")
+            ham = Hamiltonian(sys, PPparams, atomPPOrder, device, NNConfig=NNConfig, iSystem=iSys, SObool=SObool, NLbool=NLbool, cacheSO=NNConfig['cacheSO'], LSDmodels=LSDmodels, spinModel=spinModel, coupling=sys.fit_eph)
             cachedMats_info = None
             shm_dict_SO = None
             shm_dict_NL = None
-        elif (NNConfig['SObool']) and (NNConfig['cacheSO']==0):
-            print(f"cacheSO set to {NNConfig['cacheSO']}. Initializing Hamiltonian without caching SO mats.") 
-            ham = Hamiltonian(sys, PPparams, atomPPOrder, device, NNConfig=NNConfig, iSystem=iSys, SObool=NNConfig['SObool'], cacheSO=False, LSDmodels=LSDmodels, coupling=sys.fit_eph)
+        elif cacheNeeded and (NNConfig['cacheSO']==0):
+            print(f"cacheSO set to {NNConfig['cacheSO']}. Initializing Hamiltonian without caching SO/NL mats.")
+            ham = Hamiltonian(sys, PPparams, atomPPOrder, device, NNConfig=NNConfig, iSystem=iSys, SObool=SObool, NLbool=NLbool, cacheSO=False, LSDmodels=LSDmodels, spinModel=spinModel, coupling=sys.fit_eph)
             cachedMats_info = None
             shm_dict_SO = None
             shm_dict_NL = None
         else:
-            ham = Hamiltonian(sys, PPparams, atomPPOrder, device, NNConfig=NNConfig, iSystem=iSys, SObool=True, cacheSO=False, LSDmodels=LSDmodels, coupling=sys.fit_eph)
-            dummy_ham = Hamiltonian(sys, PPparams, atomPPOrder, device, NNConfig=NNConfig, iSystem=iSys, SObool=NNConfig['SObool'], LSDmodels=LSDmodels, coupling=sys.fit_eph)
+            # Parallel path. Build each k-point's SO/NL matrices DIRECTLY into
+            # its shared-memory segment, never materializing the full per-k-point
+            # stack in a private array first. This is the minimal-memory layout:
+            # the only copy of the cache lives in shared memory (the previous
+            # implementation built a complete dummy_ham.SOmats/NLmats stack and
+            # then copied it into shared memory, transiently doubling RAM).
+            ham = Hamiltonian(sys, PPparams, atomPPOrder, device, NNConfig=NNConfig, iSystem=iSys, SObool=SObool, NLbool=NLbool, cacheSO=False, LSDmodels=LSDmodels, spinModel=spinModel, coupling=sys.fit_eph)
+            # Stamp the per-job tag onto the worker-facing ham so its reattach
+            # code in calcEigValsAtK reconstructs the exact segment names below.
+            ham.shm_tag = shm_tag
 
-            if dummy_ham.SOmats is not None: 
-                # reshape dummy_ham.SOmats has shape (nkpt)*(nAtoms)*(2*nbasis) x (2*nbasis)
-                dummy_ham.SOmats
-                for kidx in range(sys.getNKpts()):
-                    SOkey = f"SO_{iSys}_{kidx}"
-                    SOvalue = {'dtype': dummy_ham.SOmats[kidx].dtype,
-                        'shape': dummy_ham.SOmats[kidx].shape,
-                    }
-                    cachedMats_info[SOkey] = SOvalue
+            nbv = ham.basis.shape[0]
+            nkpt = sys.getNKpts()
+            need_SO = ham.SObool
+            need_NL = ham.NLbool and ham.checknl
+            ndim_NL = 2 * nbv if ham.spinor else nbv
+            cdt = np.dtype(np.complex128)
+            itemsize = cdt.itemsize
 
-                    # Move the SOmats to shared memory
-                    shm_dict_SO[f"shm_SO_{iSys}_{kidx}"] = shared_memory.SharedMemory(create=True, size=dummy_ham.SOmats[kidx].nbytes, name=f"SOmats_{iSys}_{kidx}")
-                    tmp_arr = np.ndarray(cachedMats_info[f"SO_{iSys}_{kidx}"]['shape'], dtype=cachedMats_info[f"SO_{iSys}_{kidx}"]['dtype'], buffer=shm_dict_SO[f"shm_SO_{iSys}_{kidx}"].buf)  # Create a NumPy array backed by shared memory
-                    tmp_arr[:] = dummy_ham.SOmats[kidx][:]   # Copy the cached SOmat into shared memory
+            num_cores = NNConfig['num_cores']
+            # SO/NL init runs before any k-point worker pool exists, so it owns
+            # the node and threads over k-points regardless of num_cores (the
+            # integral kernels release the GIL). init_nworkers is the full-node
+            # thread budget for this one-shot phase.
+            use_threads = bool(NNConfig.get('init_threads', True)) and (nkpt > 1)
+            init_nworkers = init_thread_count(NNConfig.get('num_threads', 0))
 
-            if dummy_ham.NLmats is not None: 
-                # reshape dummy_ham.NLmats has shape (nkpt)*(nAtoms)*(2)*(2*nbasis) x (2*nbasis)
-                dummy_ham.NLmats
-                for kidx in range(sys.getNKpts()):
-                    NLkey = f"NL_{iSys}_{kidx}"
-                    NLvalue = {'dtype': dummy_ham.NLmats[kidx].dtype,
-                        'shape': dummy_ham.NLmats[kidx].shape,
-                    }
-                    cachedMats_info[NLkey] = NLvalue
+            # When disk_cache (low_mem) is on, each k-point's matrices are written
+            # to ./<mat_cache_dir>/ as a .npy file (labeled by the job's shm tag)
+            # and loaded one k-point at a time in calcEigValsAtK, instead of being
+            # held resident in shared memory for the whole run.
+            disk_cache = ham.disk_cache
+            if disk_cache:
+                os.makedirs(ham.mat_cache_dir, exist_ok=True)
 
-                    # Move the NLmats to shared memory
-                    shm_dict_NL[f"shm_NL_{iSys}_{kidx}"] = shared_memory.SharedMemory(create=True, size=dummy_ham.NLmats[kidx].nbytes, name=f"NLmats_{iSys}_{kidx}")
-                    tmp_arr = np.ndarray(cachedMats_info[f"NL_{iSys}_{kidx}"]['shape'], dtype=cachedMats_info[f"NL_{iSys}_{kidx}"]['dtype'], buffer=shm_dict_NL[f"shm_NL_{iSys}_{kidx}"].buf) 
-                    tmp_arr[:] = dummy_ham.NLmats[kidx][:] 
+            def _alloc_shm(name, shape):
+                nbytes = int(np.prod(shape)) * itemsize
+                shm = shared_memory.SharedMemory(create=True, size=nbytes, name=name)
+                arr = np.ndarray(shape, dtype=cdt, buffer=shm.buf)
+                arr[:] = 0
+                return shm, arr
 
-            del dummy_ham
+            def _build_cache(kind, cachedPrefix, shape, init_fn, shm_dict, shmKeyPrefix):
+                # Register shape/dtype so calcEigValsAtK takes the cached-matrix
+                # branch (cachedMats_info is its "a cache exists" discriminator).
+                for kidx in range(nkpt):
+                    cachedMats_info[f"{cachedPrefix}_{iSys}_{kidx}"] = {'dtype': cdt, 'shape': shape}
+                if disk_cache:
+                    # Build into a private array, write it out, then drop it: only
+                    # one k-point's matrices (per worker) are ever resident.
+                    def work(kidx):
+                        arr = np.zeros(shape, dtype=cdt)
+                        init_fn(kidx, arr)
+                        np.save(ham._mat_cache_path(kind, kidx), arr)
+                        del arr
+                    dest = "disk (./%s/)" % ham.mat_cache_dir
+                else:
+                    # Build directly into the shared-memory segments (no private
+                    # copy); shm_dict keeps the segments alive for the run.
+                    views = {}
+                    for kidx in range(nkpt):
+                        shm, arr = _alloc_shm(f"{kind}_{shm_tag}_{iSys}_{kidx}", shape)
+                        shm_dict[f"{shmKeyPrefix}_{iSys}_{kidx}"] = shm
+                        views[kidx] = arr
+                    def work(kidx):
+                        init_fn(kidx, views[kidx])
+                    dest = "shared memory"
+                if use_threads:
+                    n_workers = min(init_nworkers, nkpt)
+                    print(f"Building {kind} into {dest} with {n_workers} threads\n", flush=True)
+                    with ThreadPoolExecutor(max_workers=n_workers) as ex:
+                        list(ex.map(work, range(nkpt)))
+                else:
+                    for kidx in range(nkpt):
+                        work(kidx)
+
+            # Preflight the shared-memory footprint: raise a clear RuntimeError
+            # now rather than SIGBUS ("Bus error") partway through zero-filling
+            # the mmap'd segments when SO+NL exceed /dev/shm (tmpfs cap) or free
+            # RAM. Skipped for the disk-backed (low_mem) path, which is O(1) RAM.
+            if not disk_cache:
+                preflight_shm_capacity(ham.nMatGroups, nbv, nkpt, ham.spinor,
+                                       need_SO, need_NL, itemsize)
+
+            if need_SO:
+                so_shape = (ham.nMatGroups, 2 * nbv, 2 * nbv)
+                _build_cache("SOmats", "SO", so_shape, ham.initSOmat_fast_oneKpt, shm_dict_SO, "shm_SO")
+
+            if need_NL:
+                nl_shape = (ham.nMatGroups, 2, ndim_NL, ndim_NL)
+                _build_cache("NLmats", "NL", nl_shape, ham.initNLmat_fast_oneKpt, shm_dict_NL, "shm_NL")
+
             gc.collect()
-            print("Finished putting the cached SO and NLmats into shared memory ...")
+            where = f"disk (./{ham.mat_cache_dir}/)" if ham.disk_cache else "shared memory"
+            print(f"Finished building the cached SO and NLmats into {where} ...")
         hams.append(ham)
         end_time = time.time()
         print(f"Elapsed time: {(end_time - start_time):.2f} seconds\n")

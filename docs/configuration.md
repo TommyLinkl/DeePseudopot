@@ -22,6 +22,7 @@ The parser accepts `key = value` pairs, ignores blank lines, and strips anything
 | `memory_flag` | bool (0/1) | Toggle for generating memory usage reports for debugging (run with `mprof` to generate the report and plots). |
 | `runtime_flag` | bool (0/1) | Toggle for wall-clock timers and debugging print statements to stdout. |
 | `printGrad` | bool (0/1) | Toggle for printing out per-layer gradient norms each epoch. Helps debug vanishing/exploding gradients or confirm that all atoms receive updates. |
+| `eval_bands_only` | bool (0/1) | When `1`, evaluate the band structure directly from a given local pseudopotential and **stop** — no training of any kind. The source is auto-detected in the inputs folder: a tabulated reciprocal-space potential `init_qSpace_pot.par`, a tabulated real-space potential `init_rSpace_pot.par` (Fourier-transformed in-code), a saved NN `init_PPmodel.pth`, or (if none) the analytic Zunger `init_<atom>Params.par`. Outputs are written as `evalBS_*`. Spin-polarized tables are supported via the `*_spin` files when `tot_magnetization != 0`. Requires `local_env_corr = 0`. See [Direct band structure from a given potential](workflows.md#direct-band-structure-from-a-given-potential-no-training-eval_bands_only). |
 
 
 ## Spin-Orbit
@@ -31,7 +32,8 @@ See [Long-range (LR), spin-orbit coupling (SOC), nonlocal (NL), and strain terms
 | Key | Type | Effect / Options |
 | --- | --- | --- |
 | `SObool` | bool (0/1) | Toggle for the spin-orbit coupling matrices. Only enable when the bundle includes SO information in `init_<atom>Params.par` and the training data expects SOC splittings, as constructing the SOC Hamiltonian drastically increases runtime and memory. |
-| `cacheSO` | bool (0/1) | Valid only when `SObool = 1`. Caches SO/NL matrices in shared memory for faster repeated access, but slightly memory hungry. `0` recomputes the matrices each epoch (slower but safer on limited RAM). <br>Strongly recommended to turn on when training with SO/NL parameters. |
+| `NLbool` | bool (0/1) | Toggle for the non-local (l=1 projector) potential, **independent of `SObool`**. The non-local potential is block-diagonal in spin, so it can be evaluated with or without spin-orbit. If omitted, `NLbool` defaults to the value of `SObool`, which reproduces the legacy behavior (the non-local potential was only ever built when SOC was on). Set `NLbool = 1` with `SObool = 0` to include the non-local potential in a scalar-relativistic (no SOC) calculation; set `NLbool = 0` with `SObool = 1` to run SOC without the non-local term. The non-local coefficients are `ppParams[6-7]`. |
+| `cacheSO` | bool (0/1) | Applies when `SObool = 1` and/or `NLbool = 1`. Caches SO/NL matrices in shared memory for faster repeated access, but slightly memory hungry. `0` recomputes the matrices each epoch (slower but safer on limited RAM). <br>Strongly recommended to turn on when training with SO/NL parameters. |
 
 
 ## Model Architecture Details

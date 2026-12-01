@@ -5,6 +5,27 @@ import numpy as np
 
 torch.set_default_dtype(torch.float64)
 
+
+def zero_init_final_layer(model):
+    """Zero the weight and bias of the final linear layer of `model`.
+
+    Works for the bare MLP classes (which store layers in `.hidden_l` or
+    `.hidden`) and for the decay-Gaussian wrappers (which hold the MLP in
+    `.neural_network`). Used to initialize the spin-field net so the spin
+    splitting b(q) == 0 at the start of training (the spin-polarized local
+    potential then begins exactly from the unpolarized solution).
+    """
+    sub = getattr(model, 'neural_network', model)
+    for attr in ('hidden_l', 'hidden'):
+        if hasattr(sub, attr):
+            last = getattr(sub, attr)[-1]
+            nn.init.zeros_(last.weight)
+            nn.init.zeros_(last.bias)
+            return
+    raise ValueError("zero_init_final_layer: could not locate the final linear layer "
+                     f"of model type {type(model).__name__}")
+
+
 # this model accepts a vector for the layers, i.e. [inp, hidden1, hidden2,...hiddenM,out]
 # with sigmoid activation
 class Net_sig(nn.Module):
@@ -547,6 +568,86 @@ class Net_celu_HeInit_decayGaussian_LSD(nn.Module):
 
         return output
 
+
+class Net_celu_HeInit_FourierQ_decayGaussian_LSD(nn.Module):
+    """LSD q-space net with a Fourier-feature encoding of q (spectral-bias cure).
+
+    Motivation: Delta v(q) for these pseudopotentials is a handful of sharp
+    peaks/dips concentrated in q in [0, ~2] (widths ~0.1-0.15 in q). A plain CELU
+    MLP on the raw scalar q has strong spectral bias and smooths those features
+    out -- the reason direct q-space fits were hard. Following Tancik et al. 2020
+    ("Fourier Features Let Networks Learn High Frequency Functions"), we replace
+    the raw q input to the sub-network with a bank of sinusoids at fixed,
+    log-spaced ANGULAR frequencies over the physically relevant band, so the MLP
+    can represent the sharp q-structure with an unbiased kernel.
+
+    Contract identical to Net_celu_HeInit_decayGaussian_LSD: input x =
+    [descriptors, q] (q is the LAST column), output Delta v(q); the N_ref
+    subtraction (Delta v(N_ref, q) == 0) and the Gaussian high-q decay are kept.
+    Because the featurization is internal to forward(), the ham inference/FT path
+    calls this exactly like the baseline model -- no downstream change.
+
+    Normalization: in_mean/in_std keep shape Layers[0] = n_descr + 1 so the
+    existing init_LSD_train_GPU standardization code (which sets them from the
+    full [descr, q] training inputs) is reused verbatim. Descriptors are
+    standardized with in_mean[:-1]/in_std[:-1]; the sinusoids are built on RAW,
+    physical q (so the frequencies are fixed and meaningful at inference); a
+    single standardized-q linear feature (using in_mean[-1]/in_std[-1]) is
+    appended so a slowly-varying / DC trend is easy to represent too.
+    """
+    def __init__(self, Layers, gaussian_std, n_freq=24, f_min=0.3, f_max=40.0):
+        super(Net_celu_HeInit_FourierQ_decayGaussian_LSD, self).__init__()
+
+        n_in    = int(Layers[0])          # n_descr + 1, by the main.py convention
+        n_descr = n_in - 1
+        self.n_descr = n_descr
+
+        # Fixed log-spaced ANGULAR frequencies omega_k (rad per unit q). The band
+        # [f_min, f_max] is set from the target's sharpness: features ~0.1-0.15
+        # wide in q need omega up to ~pi/0.12 ~ 26, and the coarsest structure
+        # spans the [0,2] window (omega ~ 1). Defaults bracket that with margin.
+        freqs = torch.tensor(np.logspace(np.log10(f_min), np.log10(f_max), n_freq),
+                             dtype=torch.get_default_dtype())
+        self.register_buffer('freqs', freqs)                  # [n_freq]
+        self.n_freq = n_freq
+
+        # sub-network input = normalized descriptors (n_descr)
+        #                   + sin(omega q), cos(omega q)   (2 * n_freq)
+        #                   + one standardized-q linear feature (1)
+        fourier_dim = 2 * n_freq + 1
+        sub_layers  = [n_descr + fourier_dim] + list(Layers[1:])
+        self.neural_network = Net_celu_HeInit(sub_layers)
+
+        # zero-init the final layer -> Delta v starts at 0 (train from baseline PP)
+        last_layer = self.neural_network.hidden_l[-1]
+        nn.init.zeros_(last_layer.weight)
+        nn.init.zeros_(last_layer.bias)
+
+        self.register_buffer('N_ref', None)
+        self.register_buffer('gaussian_std', torch.tensor(gaussian_std))
+
+        # Sized to the FULL [descr, q] input (Layers[0]) so init_LSD_train_GPU's
+        # standardization code assigns to it unchanged; identity by default.
+        self.register_buffer('in_mean', torch.zeros(n_in))
+        self.register_buffer('in_std',  torch.ones(n_in))
+
+    def _featurize(self, desc, q):
+        """[desc (B,n_descr), q (B,1)] -> sub-network input (B, n_descr+2*n_freq+1)."""
+        dn = (desc - self.in_mean[:-1]) / self.in_std[:-1]     # standardized descriptors
+        wq = q * self.freqs.view(1, -1)                        # (B, n_freq) on RAW q
+        qn = (q - self.in_mean[-1]) / self.in_std[-1]          # standardized-q linear feat
+        return torch.cat([dn, torch.sin(wq), torch.cos(wq), qn], dim=1)
+
+    def forward(self, x):
+        q    = x[:, -1:].clone()                               # (B,1), raw physical q
+        desc = x[:, :-1]                                       # (B, n_descr)
+        gaussian = torch.exp(-q**2 / (2 * self.gaussian_std**2))
+        N_ref_expanded = self.N_ref.expand(x.shape[0], -1)     # (B, n_descr)
+        out     = self.neural_network(self._featurize(desc, q))
+        out_ref = self.neural_network(self._featurize(N_ref_expanded, q))
+        return (out - out_ref) * gaussian
+
+
 class OscillatingActivation(nn.Module):
     """
     Activation function: x + (1/a) * sin^2(ax)
@@ -767,8 +868,96 @@ class Net_relu_xavier_BN_dropout_decayGaussian(nn.Module):
         super(Net_relu_xavier_BN_dropout_decayGaussian, self).__init__()
         self.neural_network = Net_relu_xavier_BN_dropout(Layers)
         self.gaussian_std = torch.tensor(gaussian_std, requires_grad=False)
-    
+
     def forward(self, x):
         gaussian = torch.exp(-x**2/(2*self.gaussian_std**2))
         output = self.neural_network(x) * gaussian
         return output
+
+
+class TabulatedLocalPP(nn.Module):
+    """
+    A drop-in replacement for the local-potential NN (PPmodel) that returns a
+    *tabulated* q-space form factor v(q) by linear interpolation of a precomputed
+    table, instead of evaluating a trained network.
+
+    This is what lets the Hamiltonian evaluate a band structure DIRECTLY from a
+    given local pseudopotential -- supplied as a q-space table
+    (init_qSpace_pot.par) or a real-space table that is Fourier-transformed to
+    q-space first -- with NO training of any kind. Because the interface matches
+    PPmodel exactly (callable on a [N,1] column of |q| values, returning a
+    [N, nType] tensor of form factors), it plugs straight into the existing
+    NN_locbool=True branch of Hamiltonian.buildVlocMat; the long-range Coulomb
+    tail is still added analytically there from PPparams[atom][4], so the table
+    stored here is the SHORT-RANGE form factor -- exactly the quantity that
+    NN_train.write_PP_qSpace dumps (model(q) on a q-grid). Set the 5th local
+    parameter (lr_coeff, index 4) to 0 for an atom type if the supplied table is
+    already the full potential and no analytic tail should be added.
+
+    Column order MUST match atomPPOrder, so model(q)[:, i] is the form factor of
+    atomPPOrder[i].
+
+    Parameters
+    ----------
+    q_grid : 1D array/tensor, shape (Nq,)
+        The |q| grid the table is sampled on. Need not be sorted; it is sorted
+        internally. A uniform grid is not required for interpolation, but if this
+        table came from a real-space FT the grid is uniform by construction.
+    v_table : array/tensor, shape (Nq,) or (Nq, nType)
+        The form factor(s). One column per atom type, in atomPPOrder.
+    """
+    def __init__(self, q_grid, v_table):
+        super(TabulatedLocalPP, self).__init__()
+        dtype = torch.get_default_dtype()
+        q = torch.as_tensor(q_grid, dtype=dtype).reshape(-1)
+        v = torch.as_tensor(v_table, dtype=dtype)
+        if v.ndim == 1:
+            v = v.reshape(-1, 1)
+        if v.shape[0] != q.shape[0]:
+            raise ValueError(
+                f"TabulatedLocalPP: q_grid has {q.shape[0]} points but v_table has "
+                f"{v.shape[0]} rows; they must match.")
+        # Interpolation requires a monotonically increasing grid.
+        order = torch.argsort(q)
+        q = q[order]
+        v = v[order]
+        self.register_buffer('q_grid', q)
+        self.register_buffer('v_table', v)
+        # One-time out-of-range warning flag (not a buffer: not part of state).
+        self._warned_oor = False
+
+    @property
+    def n_types(self):
+        return self.v_table.shape[1]
+
+    def forward(self, q):
+        qf = q.reshape(-1)
+
+        qmin = self.q_grid[0]
+        qmax = self.q_grid[-1]
+        # The plane-wave basis produces |G_i - G_j| that should fall inside the
+        # tabulated range. If not, we flat-extrapolate (clamp) and warn ONCE: a
+        # too-small qmax means the table does not cover the Hamiltonian's needs.
+        if (not self._warned_oor) and qf.numel() > 0:
+            qf_max = float(qf.max())
+            if qf_max > float(qmax) + 1e-9:
+                print(f"\tWARNING [TabulatedLocalPP]: a required |q| = {qf_max:.4f} "
+                      f"exceeds the tabulated q-grid max = {float(qmax):.4f}. "
+                      f"Flat-extrapolating the form factor beyond the grid; extend "
+                      f"qmax (or the real-space grid / q-grid) to cover the basis.")
+                self._warned_oor = True
+
+        qc = torch.clamp(qf, qmin, qmax)
+        # Right-closed bucket search, then clamp so idx-1 and idx are both valid
+        # interior indices of a nonempty grid.
+        idx = torch.searchsorted(self.q_grid, qc, right=True)
+        idx = torch.clamp(idx, 1, self.q_grid.shape[0] - 1)
+        q0 = self.q_grid[idx - 1]
+        q1 = self.q_grid[idx]
+        denom = q1 - q0
+        # Guard against any coincident grid points (denom == 0).
+        w = torch.where(denom > 0, (qc - q0) / denom, torch.zeros_like(qc))
+        v0 = self.v_table[idx - 1]           # [N, nType]
+        v1 = self.v_table[idx]               # [N, nType]
+        out = v0 + (v1 - v0) * w.reshape(-1, 1)
+        return out

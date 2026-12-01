@@ -70,7 +70,14 @@ def compute_mace_descriptors(atoms, model="medium"):
     if os.path.exists(path):
         return np.load(path)
     calc = load_mace_model(model=model)
-    desc = np.asarray(calc.get_descriptors(atoms, invariants_only=True), dtype=np.float64)
+    # MACE's forward pass computes forces via torch.autograd.grad internally, so it
+    # needs grad ENABLED even though we only read the (detached) node_feats. Force
+    # it on here regardless of the caller's context: descriptor gradients (dN_dR)
+    # are computed by finite-difference of THIS function inside a torch.no_grad()
+    # eval (e.g. e-ph coupling prediction), where MACE would otherwise raise
+    # "element 0 of tensors does not require grad and does not have a grad_fn".
+    with torch.enable_grad():
+        desc = np.asarray(calc.get_descriptors(atoms, invariants_only=True), dtype=np.float64)
     np.save(path, desc)
     return desc
 
