@@ -18,7 +18,7 @@ import numpy as np
 
 from utils.read import read_NNConfigFile, setAllBulkSystems, setNN, setNN_LSD
 from utils.nn_models import zero_init_final_layer
-from utils.pp_func import FT_converge_and_write_pp, plotPP_spin
+from utils.pp_func import FT_converge_and_write_pp, plotPP_spin, write_PP_rSpace_spin
 from utils.init_NN_train import init_ZungerPP, init_ZungerPP_spin, init_optimizer
 from utils.init_LSD_train import init_LSD_PP
 from utils.NN_train import weighted_mse_bandStruct, weighted_mse_energiesAtKpt, weighted_relative_mse_bandStruct, weighted_relative_mse_energiesAtKpt, bandStruct_train_GPU, evalBS_noGrad, runMC_NN, write_PP_qSpace, write_PP_qSpace_spin
@@ -145,7 +145,8 @@ def main(inputsFolder = 'inputs/', resultsFolder = 'results/'):
     if NNConfig.get('eval_bands_only', False):
         run_eval_bands_only(inputsFolder, resultsFolder, NNConfig, hams, systems,
                             cachedMats_info, atomPPOrder,
-                            default_PPmodel=PPmodel, default_spinModel=spinModel)
+                            default_PPmodel=PPmodel, default_spinModel=spinModel,
+                            PPparams=PPparams)
         # Free shared-memory SO/NL caches (mirrors the cleanup at the end of main).
         if shm_dict_SO is not None:
             for shm in shm_dict_SO.values():
@@ -197,6 +198,8 @@ def main(inputsFolder = 'inputs/', resultsFolder = 'results/'):
     torch.save(PPmodel.state_dict(), f"{resultsFolder}initZunger_PPmodel.pth")
     if spinModel is not None:
         write_PP_qSpace_spin(f'{resultsFolder}initZunger_qSpace_pot_spin.dat', PPmodel, spinModel, atomPPOrder)
+        # Real-space V_up(r)/V_down(r) on the same grid as initZunger_pot_<atom>.dat.
+        write_PP_rSpace_spin(atomPPOrder, PPmodel, spinModel, 40.0, 2048, 2048, f'{resultsFolder}initZunger_pot', PPparams, Rmax)
         fig_spin = plotPP_spin(atomPPOrder, ZungerPPFunc_val.q, PPmodel(ZungerPPFunc_val.q), spinModel(ZungerPPFunc_val.q), "initZunger", NNConfig['SHOWPLOTS'])
         fig_spin.savefig(f'{resultsFolder}initZunger_plotPP_spin.pdf')
         fig_spin.savefig(f'{resultsFolder}initZunger_plotPP_spin.png')
@@ -246,6 +249,8 @@ def main(inputsFolder = 'inputs/', resultsFolder = 'results/'):
         if bestSpinModel is not None:
             bestSpinModel.eval()
             write_PP_qSpace_spin(f'{resultsFolder}best_qSpace_pot_spin.dat', bestModel, bestSpinModel, atomPPOrder, qmax=NNConfig.get('qmax', 40.0), nQGrid=NNConfig.get('nQGrid', 4096))
+            # Real-space V_up(r)/V_down(r) on the same grid as best_pot_<atom>.dat.
+            write_PP_rSpace_spin(atomPPOrder, bestModel, bestSpinModel, 40.0, 2048, 2048, resultsFolder + 'best_pot', PPparams, Rmax)
             fig_spin = plotPP_spin(atomPPOrder, ZungerPPFunc_val.q, bestModel(ZungerPPFunc_val.q), bestSpinModel(ZungerPPFunc_val.q), "best", NNConfig['SHOWPLOTS'])
             fig_spin.savefig(f'{resultsFolder}best_plotPP_spin.pdf')
             fig_spin.savefig(f'{resultsFolder}best_plotPP_spin.png')
@@ -264,6 +269,9 @@ def main(inputsFolder = 'inputs/', resultsFolder = 'results/'):
     if spinModel is not None:
         spinModel.eval()
         write_PP_qSpace_spin(f'{resultsFolder}final_qSpace_pot_spin.dat', PPmodel, spinModel, atomPPOrder, qmax=NNConfig.get('qmax', 40.0), nQGrid=NNConfig.get('nQGrid', 4096))
+        # Real-space V_up(r)/V_down(r) (per-atom + bundled) for the filter code,
+        # on the same grid FT_converge_and_write_pp used for final_pot_<atom>.dat.
+        write_PP_rSpace_spin(atomPPOrder, PPmodel, spinModel, 40.0, 4096, 4096, resultsFolder + 'final_pot', PPparams, Rmax)
         fig_spin = plotPP_spin(atomPPOrder, ZungerPPFunc_val.q, PPmodel(ZungerPPFunc_val.q), spinModel(ZungerPPFunc_val.q), "final", NNConfig['SHOWPLOTS'])
         fig_spin.savefig(f'{resultsFolder}final_plotPP_spin.pdf')
         fig_spin.savefig(f'{resultsFolder}final_plotPP_spin.png')

@@ -558,8 +558,101 @@ def FT_converge_and_write_pp(atomPPOrder, qmax_array, nQGrid_array, nRGrid_array
         potq = torch.cat((choiceQGrid.view(-1,1), NN[:, iAtom].view(-1,1)), dim=1).detach().numpy()
         np.savetxt(potRAtomFilePrefix+"_"+atomPPOrder[iAtom]+".dat", pot, delimiter='    ', fmt='%e')
         np.savetxt(potRAtomFilePrefix+"_q_"+atomPPOrder[iAtom]+".dat", potq, delimiter='    ', fmt='%e')
-    if SHOWPLOTS: 
+    if SHOWPLOTS:
         plt.show()
+    return
+
+
+def write_PP_rSpace_spin(atomPPOrder, model, spinModel, choiceQMax, choiceNQGrid,
+                         choiceNRGrid, potRAtomFilePrefix, PPparams, Rmax=25,
+                         LRgamma=0.2):
+    """
+    Write the spin-resolved local pseudopotentials in REAL space -- the
+    real-space analogue of NN_train.write_PP_qSpace_spin (which writes them in
+    q-space). Needed by the filter code, which consumes the LOCAL potential as a
+    per-atom real-space table and, for a spin-polarized run, needs V_up(r) and
+    V_down(r) separately (FT_converge_and_write_pp only writes the spin-averaged
+    V0(r)).
+
+    For each atom type the q-space SHORT-RANGE form factors of the
+    spin-independent potential V0 (= model) and of the learned spin/exchange
+    field b (= spinModel) are Fourier-transformed to real space (realSpacePot).
+    The analytic long-range Coulomb tail  lr_coeff * erf(LRgamma * r) / r  is
+    added to V0 ONLY; b carries no Coulomb tail. The channels are then combined
+    exactly as ham.buildVlocMat does when magnetic:
+
+        V_up(r)   = [V0_short(r) + LR_tail(r)] + b(r)
+        V_down(r) = [V0_short(r) + LR_tail(r)] - b(r)
+
+    This is the same tail convention (and 0.2 attenuation) that
+    FT_converge_and_write_pp uses for the spin-averaged real-space potential, so
+    V_up and V_down reduce to that averaged V0(r) when b == 0.
+
+    Files written, per atom type <a>:
+        <potRAtomFilePrefix>_up_<a>.dat    columns:  r    V_up(r)
+        <potRAtomFilePrefix>_down_<a>.dat  columns:  r    V_down(r)
+    each in the SAME 2-column (r, V) layout as the spin-averaged
+    <potRAtomFilePrefix>_<a>.dat from FT_converge_and_write_pp, so the filter's
+    per-atom real-space potential reader consumes them unchanged. In addition a
+    single bundled, column-labeled file
+        <potRAtomFilePrefix>_spin.dat
+            columns:  r   V0(r)_<a>   b(r)_<a>   Vup(r)_<a>   Vdn(r)_<a>  ...
+    is written, mirroring write_PP_qSpace_spin's layout (and readable back by
+    eval_bands as init_rSpace_pot_spin.par).
+    """
+    choiceQGrid = torch.linspace(0.0, choiceQMax, int(choiceNQGrid)).view(-1, 1)
+    V0_q = model(choiceQGrid)
+    b_q = spinModel(choiceQGrid)
+
+    r = None
+    V0_cols, b_cols, Vup_cols, Vdn_cols = [], [], [], []
+    for iAtom in range(len(atomPPOrder)):
+        (vr, V0_r) = realSpacePot(choiceQGrid.view(-1), V0_q[:, iAtom].view(-1),
+                                  choiceNRGrid, Rmax)
+        (_, b_r) = realSpacePot(choiceQGrid.view(-1), b_q[:, iAtom].view(-1),
+                                choiceNRGrid, Rmax)
+        # Long-range Coulomb tail: on V0 only (spin-independent), same form as
+        # FT_converge_and_write_pp. b (exchange splitting) is short-ranged.
+        lr_coeff = PPparams[atomPPOrder[iAtom]][4]
+        V0_r = V0_r.clone()
+        V0_r[1:] += lr_coeff * scp.erf(LRgamma * vr[1:]) / vr[1:]
+        V0_r[0] += lr_coeff * scp.erf(LRgamma * 1e-10) / 1e-10
+
+        Vup_r = V0_r + b_r
+        Vdn_r = V0_r - b_r
+
+        if r is None:
+            r = vr
+        V0_cols.append(V0_r)
+        b_cols.append(b_r)
+        Vup_cols.append(Vup_r)
+        Vdn_cols.append(Vdn_r)
+
+        # Per-atom 2-column files, matching the spin-averaged file layout so the
+        # filter's existing reader works unchanged.
+        up = torch.cat((vr, Vup_r), dim=1).detach().numpy()
+        dn = torch.cat((vr, Vdn_r), dim=1).detach().numpy()
+        np.savetxt(f"{potRAtomFilePrefix}_up_{atomPPOrder[iAtom]}.dat", up,
+                   delimiter='    ', fmt='%e')
+        np.savetxt(f"{potRAtomFilePrefix}_down_{atomPPOrder[iAtom]}.dat", dn,
+                   delimiter='    ', fmt='%e')
+
+    # Bundled, column-labeled file (parallel to write_PP_qSpace_spin).
+    r_np = r.view(-1).detach().numpy()
+    with open(f"{potRAtomFilePrefix}_spin.dat", 'w') as fh:
+        fh.write("# r          ")
+        for a in atomPPOrder:
+            fh.write(f"V0(r)_{a}          b(r)_{a}          "
+                     f"Vup(r)_{a}          Vdn(r)_{a}          ")
+        fh.write("\n")
+        for i in range(len(r_np)):
+            fh.write(f"{r_np[i]:.8f}          ")
+            for iAtom in range(len(atomPPOrder)):
+                fh.write(f"{float(V0_cols[iAtom][i,0]):.8f}          "
+                         f"{float(b_cols[iAtom][i,0]):.8f}          "
+                         f"{float(Vup_cols[iAtom][i,0]):.8f}          "
+                         f"{float(Vdn_cols[iAtom][i,0]):.8f}          ")
+            fh.write("\n")
     return
 
 

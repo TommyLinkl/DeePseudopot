@@ -311,19 +311,33 @@ def build_eval_only_models(inputsFolder, atomPPOrder, NNConfig,
 
 def run_eval_bands_only(inputsFolder, resultsFolder, NNConfig, hams, systems,
                         cachedMats_info, atomPPOrder, default_PPmodel=None,
-                        default_spinModel=None):
+                        default_spinModel=None, PPparams=None):
     """Evaluate (and write) the band structure from the initialized local
     potential with NO training, then return the loss tensor.
 
     This is the orchestration behind `eval_bands_only = 1`: it builds the
     local-potential model(s) via build_eval_only_models, runs NN_train.evalBS_noGrad
     (which sets NN_locbool, diagonalizes with no grad, and writes the band
-    structure + plot), and dumps the q-space potential actually used. Output files
-    are named evalBS_* (not the legacy initZunger_*).
+    structure + plot), and dumps the potential actually used. Output files
+    are named evalBS_* (not the legacy initZunger_*):
+
+        evalBS_qSpace_pot.dat        q-space V0(q) (spin-averaged local PP)
+        evalBS_qSpace_pot_spin.dat   q-space V0/b/Vup/Vdn (spin-polarized only)
+        evalBS_pot_<atom>.dat        real-space V0(r) per atom type
+        evalBS_pot_up_<atom>.dat     real-space V_up(r) per atom (spin-polarized)
+        evalBS_pot_down_<atom>.dat   real-space V_down(r) per atom (spin-polarized)
+        evalBS_pot_spin.dat          bundled real-space V0/b/Vup/Vdn table
+
+    The real-space files are what the filter code consumes. `PPparams` supplies
+    the per-type long-range Coulomb coefficient (index 4) that buildVlocMat adds
+    on top of the tabulated short-range form factor; it is required to write a
+    real-space potential consistent with the one actually diagonalized.
     """
     # Imported here (not at module top) to keep utils.eval_bands importable from
     # lightweight contexts/tests without pulling in the full training stack.
     from .NN_train import evalBS_noGrad, write_PP_qSpace, write_PP_qSpace_spin
+    from .pp_func import realSpacePot, write_PP_rSpace_spin
+    import scipy.special as scp
 
     if NNConfig.get('local_env_corr', 0):
         raise ValueError(
@@ -346,16 +360,50 @@ def run_eval_bands_only(inputsFolder, resultsFolder, NNConfig, hams, systems,
     print(f"EVAL-ONLY: band structure(s) written to "
           f"{resultsFolder}evalBS_BS_sys*.dat and {BSplotFilename}.")
 
-    # Dump the q-space local potential actually used, for the record. When the
-    # model is the analytic-Zunger path (PPmodel is None) there is no tabulated
-    # model to serialize, so skip.
+    # Dump the local potential actually used, for the record. When the model is
+    # the analytic-Zunger path (PPmodel is None) there is no tabulated model to
+    # serialize, so skip.
     if PPmodel is not None:
         qmax = float(NNConfig.get('qmax', 40.0))
         nQGrid = int(NNConfig.get('nQGrid', 4096))
         write_PP_qSpace(f'{resultsFolder}evalBS_qSpace_pot.dat', PPmodel,
                         atomPPOrder, qmax=qmax, nQGrid=nQGrid)
+
+        # Real-space local potential(s) for the filter code. The tabulated/NN
+        # model holds the SHORT-RANGE form factor; buildVlocMat adds the analytic
+        # long-range Coulomb tail (lr_coeff * erf(0.2 r)/r, lr_coeff =
+        # PPparams[atom][4]), so we add the identical tail here to reproduce the
+        # potential that was actually diagonalized. If a supplied table was
+        # already the full potential, its lr_coeff should be 0 (see module docs),
+        # and then no tail is added -- consistent by construction.
+        nRGrid = int(NNConfig.get('nRGrid', nQGrid))
+        Rmax = float(NNConfig.get('Rmax', 300.0))
+        LRgamma = 0.2
+        if PPparams is None:
+            print("\tWARNING [eval_bands]: PPparams not provided; writing the "
+                  "real-space potential WITHOUT the long-range Coulomb tail. "
+                  "This is correct only if every atom type's lr_coeff is 0.")
+        qGrid = torch.linspace(0.0, qmax, nQGrid)
+        V0_q = PPmodel(qGrid.view(-1, 1))
+        for iAtom, atom in enumerate(atomPPOrder):
+            (vr, V0_r) = realSpacePot(qGrid, V0_q[:, iAtom].view(-1), nRGrid, Rmax)
+            lr_coeff = PPparams[atom][4] if PPparams is not None else 0.0
+            V0_r = V0_r.clone()
+            V0_r[1:] += lr_coeff * scp.erf(LRgamma * vr[1:]) / vr[1:]
+            V0_r[0] += lr_coeff * scp.erf(LRgamma * 1e-10) / 1e-10
+            pot = torch.cat((vr, V0_r), dim=1).detach().numpy()
+            np.savetxt(f'{resultsFolder}evalBS_pot_{atom}.dat', pot,
+                       delimiter='    ', fmt='%e')
+
         if spinModel is not None:
             write_PP_qSpace_spin(f'{resultsFolder}evalBS_qSpace_pot_spin.dat',
                                  PPmodel, spinModel, atomPPOrder,
                                  qmax=qmax, nQGrid=nQGrid)
+            # Real-space V_up(r)/V_down(r), per-atom + bundled, same grid as
+            # evalBS_pot_<atom>.dat above.
+            pp = PPparams if PPparams is not None else {
+                a: [0.0, 0.0, 0.0, 0.0, 0.0] for a in atomPPOrder}
+            write_PP_rSpace_spin(atomPPOrder, PPmodel, spinModel, qmax, nQGrid,
+                                 nRGrid, f'{resultsFolder}evalBS_pot', pp,
+                                 Rmax=Rmax, LRgamma=LRgamma)
     return totalMSE
